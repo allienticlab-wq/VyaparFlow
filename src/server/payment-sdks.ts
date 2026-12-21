@@ -25,6 +25,19 @@ export interface ResolvedOrgIntegrations {
   irpMode: 'sandbox' | 'live';
   irpClientId: string;
   irpClientSecret: string;
+  gstnEnabled: boolean;
+  gstnMode: 'sandbox' | 'live';
+  gstnBaseUrl: string;
+  gstnUsername: string;
+  gstnClientId: string;
+  gstnClientSecret: string;
+  gstnAppKey: string;
+  gstnAuthToken: string;
+  gstnTokenExpiresAt: string | null;
+  gstnLastAuthStatus: string;
+  gstnLastAuthAt: string | null;
+  gstnLastAuthMessage: string;
+  gstnLastAuthLatencyMs: number;
 }
 
 export interface MaskedOrgIntegrations {
@@ -54,6 +67,23 @@ export interface MaskedOrgIntegrations {
   irpClientId: string;
   hasIrpClientSecret: boolean;
   irpClientSecretMasked: string;
+  gstnEnabled: boolean;
+  gstnMode: 'sandbox' | 'live';
+  gstnBaseUrl: string;
+  gstnUsername: string;
+  gstnClientId: string;
+  hasGstnClientSecret: boolean;
+  gstnClientSecretMasked: string;
+  hasGstnAppKey: boolean;
+  gstnAppKeyMasked: string;
+  hasGstnAuthToken: boolean;
+  gstnAuthTokenMasked: string;
+  gstnTokenActive: boolean;
+  gstnTokenExpiresAt: string | null;
+  gstnLastAuthStatus: string;
+  gstnLastAuthAt: string | null;
+  gstnLastAuthMessage: string;
+  gstnLastAuthLatencyMs: number;
 }
 
 export async function getResolvedOrgIntegrations(orgId: number): Promise<ResolvedOrgIntegrations> {
@@ -75,6 +105,16 @@ export async function getResolvedOrgIntegrations(orgId: number): Promise<Resolve
 
   const irpClientId = row?.irpClientId || process.env['IRP_CLIENT_ID'] || '';
   const irpClientSecret = decryptSecret(row?.irpClientSecretEnc || '') || process.env['IRP_CLIENT_SECRET'] || '';
+
+  const gstnBaseUrl = row?.gstnBaseUrl || process.env['GSTN_SANDBOX_BASE_URL'] || '';
+  const gstnUsername = row?.gstnUsername || process.env['GSTN_API_USERNAME'] || '';
+  const gstnClientId = row?.gstnClientId || process.env['GSTN_CLIENT_ID'] || irpClientId;
+  const gstnClientSecret =
+    decryptSecret(row?.gstnClientSecretEnc || '') || process.env['GSTN_CLIENT_SECRET'] || irpClientSecret;
+  const gstnAppKey = decryptSecret(row?.gstnAppKeyEnc || '') || process.env['GSTN_APP_KEY'] || '';
+  const gstnAuthToken = decryptSecret(row?.gstnAuthTokenEnc || '');
+  const gstnTokenExpiresAt = row?.gstnTokenExpiresAt ? row.gstnTokenExpiresAt.toISOString() : null;
+  const gstnLastAuthAt = row?.gstnLastAuthAt ? row.gstnLastAuthAt.toISOString() : null;
 
   return {
     payuEnabled: row?.payuEnabled ?? true,
@@ -104,11 +144,27 @@ export async function getResolvedOrgIntegrations(orgId: number): Promise<Resolve
     irpMode: row?.irpMode === 'live' ? 'live' : 'sandbox',
     irpClientId,
     irpClientSecret,
+    gstnEnabled: row?.gstnEnabled ?? true,
+    gstnMode: row?.gstnMode === 'live' ? 'live' : 'sandbox',
+    gstnBaseUrl,
+    gstnUsername,
+    gstnClientId,
+    gstnClientSecret,
+    gstnAppKey,
+    gstnAuthToken,
+    gstnTokenExpiresAt,
+    gstnLastAuthStatus: row?.gstnLastAuthStatus ?? '',
+    gstnLastAuthAt,
+    gstnLastAuthMessage: row?.gstnLastAuthMessage ?? '',
+    gstnLastAuthLatencyMs: row?.gstnLastAuthLatencyMs ?? 0,
   };
 }
 
 export async function getMaskedOrgIntegrations(orgId: number): Promise<MaskedOrgIntegrations> {
   const r = await getResolvedOrgIntegrations(orgId);
+  const tokenActive = Boolean(
+    r.gstnAuthToken && r.gstnTokenExpiresAt && new Date(r.gstnTokenExpiresAt).getTime() > Date.now(),
+  );
   return {
     payuEnabled: r.payuEnabled,
     payuMode: r.payuMode,
@@ -136,6 +192,23 @@ export async function getMaskedOrgIntegrations(orgId: number): Promise<MaskedOrg
     irpClientId: r.irpClientId,
     hasIrpClientSecret: Boolean(r.irpClientSecret),
     irpClientSecretMasked: maskSecret(r.irpClientSecret),
+    gstnEnabled: r.gstnEnabled,
+    gstnMode: r.gstnMode,
+    gstnBaseUrl: r.gstnBaseUrl,
+    gstnUsername: r.gstnUsername,
+    gstnClientId: r.gstnClientId,
+    hasGstnClientSecret: Boolean(r.gstnClientSecret),
+    gstnClientSecretMasked: maskSecret(r.gstnClientSecret),
+    hasGstnAppKey: Boolean(r.gstnAppKey),
+    gstnAppKeyMasked: maskSecret(r.gstnAppKey),
+    hasGstnAuthToken: Boolean(r.gstnAuthToken),
+    gstnAuthTokenMasked: maskSecret(r.gstnAuthToken),
+    gstnTokenActive: tokenActive,
+    gstnTokenExpiresAt: r.gstnTokenExpiresAt,
+    gstnLastAuthStatus: r.gstnLastAuthStatus,
+    gstnLastAuthAt: r.gstnLastAuthAt,
+    gstnLastAuthMessage: r.gstnLastAuthMessage,
+    gstnLastAuthLatencyMs: r.gstnLastAuthLatencyMs,
   };
 }
 

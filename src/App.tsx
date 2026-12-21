@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { toast, Toaster } from 'sonner';
 import { AdminPortalView } from './components/AdminPortalView.tsx';
 import { AppShell } from './components/AppShell.tsx';
-import { CommercialLandingPage, type PendingGoogleOnboarding } from './components/CommercialLandingPage.tsx';
+import { AdminSetupPage, UserSignInPage, UserSignupPage } from './components/AuthPages.tsx';
+import { CommercialLandingPage } from './components/CommercialLandingPage.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { InvoiceEditorView } from './components/InvoiceEditorView.tsx';
 import { InvoicesView } from './components/InvoicesView.tsx';
@@ -33,7 +34,7 @@ import {
 import { ImportExportView, SettingsView } from './components/SettingsAndImportView.tsx';
 import { SubscriptionBillingView } from './components/SubscriptionBillingView.tsx';
 import { SkeletonRows } from './components/ui/primitives.tsx';
-import { authFetch, completeCommercialOnboarding, logOut, subscribeAuthState, type SessionUser } from './lib/firebase.ts';
+import { authFetch, fetchSetupStatus, logOut, subscribeAuthState, type SessionUser } from './lib/firebase.ts';
 import type { InvoiceRecord, NavView, Organization, OrgRole, WorkspaceData } from './types/app.ts';
 
 export default function App() {
@@ -114,6 +115,10 @@ const AuthenticatedApp: React.FC<{
 }) => {
   const [sessionUser, setSessionUser] = useState<SessionUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [setupRequired, setSetupRequired] = useState<boolean>(false);
+  const [setupChecked, setSetupChecked] = useState<boolean>(false);
+  const [authPage, setAuthPage] = useState<'landing' | 'signin' | 'signup'>('landing');
+  const [signupPrefillEmail, setSignupPrefillEmail] = useState('');
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [activeOrgId, setActiveOrgId] = useState<number>(0);
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null);
@@ -123,24 +128,27 @@ const AuthenticatedApp: React.FC<{
   const [cloneSource, setCloneSource] = useState<InvoiceRecord | undefined>(undefined);
   const [simulatedRole, setSimulatedRole] = useState<OrgRole>('Admin');
   const [pendingPosCount, setPendingPosCount] = useState(0);
-  const pendingGoogleOnboardingRef = useRef<PendingGoogleOnboarding | null>(null);
 
   useEffect(() => {
-    return subscribeAuthState((u) => {
+    const unsub = subscribeAuthState((u) => {
       setSessionUser(u);
       setAuthReady(true);
     });
+    fetchSetupStatus()
+      .then((st) => {
+        setSetupRequired(Boolean(st.setupRequired));
+      })
+      .catch(() => {
+        setSetupRequired(false);
+      })
+      .finally(() => setSetupChecked(true));
+    return unsub;
   }, []);
 
   const loadBootstrap = useCallback(async () => {
     if (!sessionUser) return;
     setLoadingWorkspace(true);
     try {
-      if (pendingGoogleOnboardingRef.current) {
-        const pending = pendingGoogleOnboardingRef.current;
-        pendingGoogleOnboardingRef.current = null;
-        await completeCommercialOnboarding(pending);
-      }
       const resp = await authFetch('/api/bootstrap');
       if (resp.status === 401) {
         toast.error('Session expired. Please sign in again.');
@@ -212,7 +220,7 @@ const AuthenticatedApp: React.FC<{
     loadWorkspace(workspace.organization.id);
   };
 
-  if (!authReady) {
+  if (!authReady || !setupChecked) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
         <div className="w-64">
@@ -223,18 +231,59 @@ const AuthenticatedApp: React.FC<{
   }
 
   if (!sessionUser) {
+    if (setupRequired) {
+      return (
+        <>
+          <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+          <AdminSetupPage
+            onComplete={() => {
+              setSetupRequired(false);
+              setAuthPage('landing');
+            }}
+          />
+        </>
+      );
+    }
+    if (authPage === 'signin') {
+      return (
+        <>
+          <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+          <UserSignInPage
+            onBack={() => setAuthPage('landing')}
+            onGoToSignup={() => setAuthPage('signup')}
+            onOpenClientPortal={onOpenClientPortal}
+          />
+        </>
+      );
+    }
+    if (authPage === 'signup') {
+      return (
+        <>
+          <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+          <UserSignupPage
+            initialEmail={signupPrefillEmail}
+            onBack={() => setAuthPage('landing')}
+            onGoToSignIn={() => setAuthPage('signin')}
+          />
+        </>
+      );
+    }
     return (
       <>
         <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
         <CommercialLandingPage
-          onSetPendingGoogleOnboarding={(payload) => {
-            pendingGoogleOnboardingRef.current = payload;
+          onOpenSignIn={() => setAuthPage('signin')}
+          onOpenSignup={(prefill) => {
+            setSignupPrefillEmail(prefill || '');
+            setAuthPage('signup');
           }}
           onOpenClientPortal={onOpenClientPortal}
         />
       </>
     );
   }
+
+  const isPlatformAdmin = Boolean(sessionUser.isPlatformAdmin);
 
   return (
     <>
@@ -251,6 +300,7 @@ const AuthenticatedApp: React.FC<{
         onNavigate={handleNavigate}
         userEmail={sessionUser.email || ''}
         userName={sessionUser.name || sessionUser.email?.split('@')[0] || 'User'}
+        isPlatformAdmin={isPlatformAdmin}
         darkMode={darkMode}
         onToggleDark={onToggleDark}
         effectiveRole={simulatedRole}
@@ -292,7 +342,12 @@ const AuthenticatedApp: React.FC<{
               <RecurringView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
             )}
             {activeView === 'payments' && (
-              <PaymentsView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+              <PaymentsView
+                workspace={workspace}
+                isPlatformAdmin={isPlatformAdmin}
+                onNavigateSettings={() => handleNavigate('settings')}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+              />
             )}
             {activeView === 'notes' && (
               <CreditDebitNotesView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
@@ -346,7 +401,7 @@ const AuthenticatedApp: React.FC<{
             {activeView === 'billing' && (
               <SubscriptionBillingView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
             )}
-            {activeView === 'admin' && (
+            {activeView === 'admin' && isPlatformAdmin && (
               <AdminPortalView
                 workspace={workspace}
                 effectiveRole={simulatedRole}
@@ -354,6 +409,11 @@ const AuthenticatedApp: React.FC<{
                 onRefresh={() => loadWorkspace(workspace.organization.id)}
                 onReloadBootstrap={loadBootstrap}
               />
+            )}
+            {activeView === 'admin' && !isPlatformAdmin && (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                PayU, Zoho Payments, and Admin Portal settings are restricted to the Platform Admin account. To collect payments from your customers, go to <strong>Org Settings</strong> to add your Bank Details &amp; UPI QR.
+              </div>
             )}
             {activeView === 'settings' && (
               <SettingsView

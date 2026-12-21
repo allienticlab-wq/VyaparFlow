@@ -15,6 +15,7 @@ export const users = pgTable('users', {
   email: text('email').notNull(),
   name: text('name').notNull().default(''),
   passwordHash: text('password_hash').notNull().default(''),
+  isPlatformAdmin: boolean('is_platform_admin').notNull().default(false),
   isActive: boolean('is_active').notNull().default(true),
   lastLoginAt: timestamp('last_login_at'),
   avatarUrl: text('avatar_url').notNull().default(''),
@@ -648,6 +649,19 @@ export const orgIntegrations = pgTable('org_integrations', {
   irpMode: text('irp_mode').notNull().default('sandbox'), // sandbox | live
   irpClientId: text('irp_client_id').notNull().default(''),
   irpClientSecretEnc: text('irp_client_secret_enc').notNull().default(''),
+  gstnEnabled: boolean('gstn_enabled').notNull().default(true),
+  gstnMode: text('gstn_mode').notNull().default('sandbox'), // sandbox | live
+  gstnBaseUrl: text('gstn_base_url').notNull().default(''),
+  gstnUsername: text('gstn_username').notNull().default(''),
+  gstnClientId: text('gstn_client_id').notNull().default(''),
+  gstnClientSecretEnc: text('gstn_client_secret_enc').notNull().default(''),
+  gstnAppKeyEnc: text('gstn_app_key_enc').notNull().default(''),
+  gstnAuthTokenEnc: text('gstn_auth_token_enc').notNull().default(''),
+  gstnTokenExpiresAt: timestamp('gstn_token_expires_at'),
+  gstnLastAuthStatus: text('gstn_last_auth_status').notNull().default(''), // ok | failed | pending_otp | simulated
+  gstnLastAuthAt: timestamp('gstn_last_auth_at'),
+  gstnLastAuthMessage: text('gstn_last_auth_message').notNull().default(''),
+  gstnLastAuthLatencyMs: integer('gstn_last_auth_latency_ms').notNull().default(0),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 

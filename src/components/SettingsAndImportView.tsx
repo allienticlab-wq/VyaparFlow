@@ -1,10 +1,13 @@
-import { Building2, Download, Plus, QrCode, ShieldCheck, Upload } from 'lucide-react';
+import { Building2, Download, Landmark, Plus, QrCode, ShieldCheck, Upload } from 'lucide-react';
 import React, { useState } from 'react';
 import { toast } from 'sonner';
 import { downloadBlob, exportToCsv } from '../lib/export-utils.ts';
 import { authFetch } from '../lib/firebase.ts';
-import { validateGSTIN } from '../shared/gst.ts';
+import { useUpiQrStyle } from '../lib/upi-qr-style.ts';
+import { buildUpiUri, validateGSTIN } from '../shared/gst.ts';
 import type { OrgRole, WorkspaceData } from '../types/app.ts';
+import { GstnSandboxSettingsPanel } from './GstnSandboxSettingsPanel.tsx';
+import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 import { UpiQrCustomizerModal } from './UpiQrCustomizerModal.tsx';
 import {
   Button,
@@ -138,11 +141,12 @@ export const SettingsView: React.FC<{
   onRefresh: () => void;
   onReloadBootstrap: () => void;
 }> = ({ workspace, effectiveRole, onChangeSimulatedRole, onRefresh, onReloadBootstrap }) => {
-  const [tab, setTab] = useState<'org' | 'branches' | 'team' | 'audit'>('org');
+  const [tab, setTab] = useState<'org' | 'branches' | 'gstn' | 'team' | 'audit'>('org');
   const [newOrgOpen, setNewOrgOpen] = useState(false);
   const [newBranchOpen, setNewBranchOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
+  const qrStyle = useUpiQrStyle(workspace.organization.id);
 
   const [orgForm, setOrgForm] = useState({
     name: workspace.organization.name,
@@ -152,6 +156,13 @@ export const SettingsView: React.FC<{
     city: workspace.organization.city,
     pincode: workspace.organization.pincode,
     upiVpa: workspace.organization.upiVpa,
+    upiPayeeName: workspace.organization.upiPayeeName || workspace.organization.name,
+    bankDetails: {
+      bankName: workspace.organization.bankDetails?.bankName || '',
+      accountNo: workspace.organization.bankDetails?.accountNo || '',
+      ifsc: workspace.organization.bankDetails?.ifsc || '',
+      branch: workspace.organization.bankDetails?.branch || '',
+    },
     brandColor: workspace.organization.brandColor,
     isComposition: workspace.organization.isComposition,
     eInvoiceEnabled: workspace.organization.eInvoiceEnabled,
@@ -253,6 +264,7 @@ export const SettingsView: React.FC<{
           {[
             { id: 'org', label: 'Business Profile & GST' },
             { id: 'branches', label: 'Branches & GSTINs' },
+            { id: 'gstn', label: 'GSTN Sandbox & API' },
             { id: 'team', label: 'Users & Team Roles' },
             { id: 'audit', label: 'Immutable Audit Log' },
           ].map((t) => (
@@ -294,11 +306,7 @@ export const SettingsView: React.FC<{
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="text-xs text-slate-500 dark:text-slate-400">UPI VPA (for QR Codes)</label>
-                <Input value={orgForm.upiVpa} onChange={(e) => setOrgForm({ ...orgForm, upiVpa: e.target.value })} className="mt-1 font-mono" />
-              </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="text-xs text-slate-500 dark:text-slate-400">PDF Brand Accent Color</label>
                 <div className="mt-1 flex items-center gap-2">
@@ -323,11 +331,136 @@ export const SettingsView: React.FC<{
               </label>
             </div>
 
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button type="button" variant="outline" onClick={() => setQrModalOpen(true)}>
-                <QrCode className="h-4 w-4" />
-                <span>Customize UPI QR &amp; Preview</span>
-              </Button>
+            {/* Bank Details & UPI QR Collection Section */}
+            <div className="border-t border-slate-200 pt-5 mt-2 dark:border-slate-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-slate-900 dark:text-white">
+                    <Landmark className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                    <span>Bank Details &amp; UPI QR Collection</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Shown on your tax invoices, share links, and customer portal so customers pay you directly.
+                  </p>
+                </div>
+                <Button type="button" size="sm" variant="outline" onClick={() => setQrModalOpen(true)}>
+                  <QrCode className="h-4 w-4" />
+                  <span>Customize UPI QR &amp; Preview</span>
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                <div className="lg:col-span-9 space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="text-xs text-slate-500 dark:text-slate-400">Bank Name</label>
+                      <Input
+                        value={orgForm.bankDetails.bankName}
+                        onChange={(e) =>
+                          setOrgForm({
+                            ...orgForm,
+                            bankDetails: { ...orgForm.bankDetails, bankName: e.target.value },
+                          })
+                        }
+                        placeholder="e.g. HDFC Bank"
+                        className="mt-1"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs text-slate-500 dark:text-slate-400">Branch</label>
+                      <Input
+                        value={orgForm.bankDetails.branch}
+                        onChange={(e) =>
+                          setOrgForm({
+                            ...orgForm,
+                            bankDetails: { ...orgForm.bankDetails, branch: e.target.value },
+                          })
+                        }
+                        placeholder="e.g. Indiranagar, Bengaluru"
+                        className="mt-1"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs text-slate-500 dark:text-slate-400">Account Number</label>
+                      <Input
+                        value={orgForm.bankDetails.accountNo}
+                        onChange={(e) =>
+                          setOrgForm({
+                            ...orgForm,
+                            bankDetails: { ...orgForm.bankDetails, accountNo: e.target.value },
+                          })
+                        }
+                        placeholder="Enter bank account number"
+                        className="mt-1 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs text-slate-500 dark:text-slate-400">IFSC Code</label>
+                      <Input
+                        value={orgForm.bankDetails.ifsc}
+                        onChange={(e) =>
+                          setOrgForm({
+                            ...orgForm,
+                            bankDetails: { ...orgForm.bankDetails, ifsc: e.target.value.toUpperCase() },
+                          })
+                        }
+                        placeholder="e.g. HDFC0000123"
+                        className="mt-1 font-mono uppercase"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs text-slate-500 dark:text-slate-400">UPI ID (VPA)</label>
+                      <Input
+                        value={orgForm.upiVpa}
+                        onChange={(e) => setOrgForm({ ...orgForm, upiVpa: e.target.value })}
+                        placeholder="e.g. yourbusiness@okicici"
+                        className="mt-1 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs text-slate-500 dark:text-slate-400">UPI Payee / Account Holder Name</label>
+                      <Input
+                        value={orgForm.upiPayeeName}
+                        onChange={(e) => setOrgForm({ ...orgForm, upiPayeeName: e.target.value })}
+                        placeholder="Shown inside customer UPI app"
+                        className="mt-1"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-3 flex flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-center dark:border-slate-800 dark:bg-slate-800/40">
+                  {orgForm.upiVpa.trim() ? (
+                    <>
+                      <QrCodeCanvas
+                        value={buildUpiUri({
+                          vpa: orgForm.upiVpa.trim(),
+                          payeeName: orgForm.upiPayeeName.trim() || orgForm.name,
+                          amount: 1000,
+                          invoiceNumber: 'INV-PREVIEW',
+                          includeAmount: qrStyle.showAmount,
+                        })}
+                        size={112}
+                        darkColor={qrStyle.fgColor}
+                        lightColor={qrStyle.bgColor}
+                        margin={qrStyle.margin}
+                        errorCorrectionLevel={qrStyle.errorCorrection}
+                        alt="UPI QR Preview"
+                      />
+                      <div className="mt-2 font-mono text-[11px] text-slate-600 dark:text-slate-300 truncate max-w-full">
+                        {orgForm.upiVpa.trim()}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="py-6 text-xs text-slate-500 dark:text-slate-400">
+                      Enter a UPI ID to preview your live payment QR.
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <Button type="submit">Save Organization Settings</Button>
             </div>
           </form>
@@ -374,6 +507,10 @@ export const SettingsView: React.FC<{
             </div>
           </Card>
         </div>
+      )}
+
+      {tab === 'gstn' && (
+        <GstnSandboxSettingsPanel orgId={workspace.organization.id} orgRole={effectiveRole} />
       )}
 
       {tab === 'team' && (

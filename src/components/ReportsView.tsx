@@ -5,6 +5,7 @@ import { downloadBlob, exportToCsv, exportToExcelXml, exportToTallyXml } from '.
 import { formatINR } from '../shared/gst.ts';
 import type { Gstr3bResult } from '../shared/gstr3b.ts';
 import type { WorkspaceData } from '../types/app.ts';
+import { Gstr1GstnSyncCard } from './Gstr1GstnSyncCard.tsx';
 import { Gstr3bReportPanel } from './Gstr3bReportPanel.tsx';
 import { Button, Card, Select, SkeletonRows, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
 
@@ -242,6 +243,13 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
               </table>
             </div>
           </Card>
+
+          <Gstr1GstnSyncCard
+            orgId={workspace.organization.id}
+            gstin={workspace.organization.gstin}
+            period={period}
+            fp={gstReport.gstr1Json.fp}
+          />
         </div>
       )}
 

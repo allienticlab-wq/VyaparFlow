@@ -9,11 +9,13 @@ import {
   Eye,
   FileText,
   KeyRound,
+  Landmark,
   Lock,
   LogOut,
   Mail,
   MessageSquare,
   Printer,
+  QrCode,
   Receipt,
   Search,
   ShieldAlert,
@@ -23,11 +25,125 @@ import {
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
-import { amountInWordsINR, formatINR } from '../shared/gst.ts';
+import { amountInWordsINR, buildUpiUri, formatINR } from '../shared/gst.ts';
 import type { InvoiceRecord, Organization, Party, WorkspaceData } from '../types/app.ts';
 import { InvoicePreviewSheet } from './InvoicePreviewTemplates.tsx';
 import { PaymentSdkCheckoutModal, type PaymentSdkSession } from './PaymentSdkCheckoutModal.tsx';
+import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 import { Button, Card, Input, Modal, Select, StatusLabel, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
+
+const SellerBankUpiCard: React.FC<{
+  org: Organization;
+  amount: number;
+  invoiceNumber: string;
+}> = ({ org, amount, invoiceNumber }) => {
+  const hasBank = Boolean(org.bankDetails?.accountNo);
+  const hasUpi = Boolean(org.upiVpa);
+  if (!hasBank && !hasUpi) return null;
+
+  const upiUri = hasUpi
+    ? buildUpiUri({
+        vpa: org.upiVpa,
+        payeeName: org.upiPayeeName || org.name,
+        amount,
+        invoiceNumber,
+      })
+    : '';
+
+  return (
+    <Card className="p-4 sm:p-5 no-print">
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-center">
+        <div className={hasUpi ? 'md:col-span-8 space-y-2.5' : 'md:col-span-12 space-y-2.5'}>
+          <div className="flex items-center gap-2 font-display text-sm font-semibold text-slate-900 dark:text-white">
+            <Landmark className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+            <span>Direct Bank Transfer &amp; UPI Payment Details</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+            {hasBank && (
+              <>
+                <div className="rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-800/60">
+                  <div className="text-slate-500 dark:text-slate-400">Bank &amp; Branch</div>
+                  <div className="font-medium text-slate-900 dark:text-white mt-0.5">
+                    {org.bankDetails.bankName || '—'}
+                    {org.bankDetails.branch ? ` · ${org.bankDetails.branch}` : ''}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-800/60 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Account Number</div>
+                    <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                      {org.bankDetails.accountNo}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(org.bankDetails.accountNo);
+                      toast.success('Account number copied');
+                    }}
+                    className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded dark:text-indigo-400 dark:hover:bg-indigo-950/40 cursor-pointer"
+                    title="Copy Account Number"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {org.bankDetails.ifsc && (
+                  <div className="rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-800/60 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">IFSC Code</div>
+                      <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">
+                        {org.bankDetails.ifsc}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(org.bankDetails.ifsc);
+                        toast.success('IFSC code copied');
+                      }}
+                      className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded dark:text-indigo-400 dark:hover:bg-indigo-950/40 cursor-pointer"
+                      title="Copy IFSC Code"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+            {hasUpi && (
+              <div className="rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-800/60 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-slate-500 dark:text-slate-400">UPI ID (VPA)</div>
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white mt-0.5">{org.upiVpa}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(org.upiVpa);
+                    toast.success('UPI ID copied');
+                  }}
+                  className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded dark:text-indigo-400 dark:hover:bg-indigo-950/40 cursor-pointer"
+                  title="Copy UPI ID"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        {hasUpi && (
+          <div className="md:col-span-4 flex flex-col items-center justify-center text-center border-t md:border-t-0 md:border-l border-slate-100 pt-4 md:pt-0 md:pl-4 dark:border-slate-800">
+            <QrCodeCanvas value={upiUri} size={118} alt="Scan to pay via UPI" />
+            <div className="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              <QrCode className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span>Scan to pay {formatINR(amount)}</span>
+            </div>
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+};
 
 export const StoreManagerView: React.FC<{
   workspace: WorkspaceData;
@@ -168,7 +284,7 @@ export const PublicSharePage: React.FC<{ token: string }> = ({ token }) => {
     loadDoc();
   }, [token]);
 
-  const handlePayOnline = async (mode: 'upi' | 'payu' | 'zoho_payments') => {
+  const handlePayOnline = async (mode: 'upi' | 'bank_transfer' | 'payu' | 'zoho_payments') => {
     setPaying(true);
     try {
       if (mode === 'payu' || mode === 'zoho_payments') {
@@ -251,14 +367,21 @@ export const PublicSharePage: React.FC<{ token: string }> = ({ token }) => {
             </Button>
             {data.invoice.balanceDue > 0 ? (
               <>
-                <Button size="sm" disabled={paying} onClick={() => handlePayOnline('payu')}>
-                  Pay {formatINR(data.invoice.balanceDue)} via PayU
+                {Boolean(data.organization.allowGatewayPayments) && (
+                  <>
+                    <Button size="sm" disabled={paying} onClick={() => handlePayOnline('payu')}>
+                      Pay {formatINR(data.invoice.balanceDue)} via PayU
+                    </Button>
+                    <Button size="sm" variant="outline" disabled={paying} onClick={() => handlePayOnline('zoho_payments')}>
+                      Zoho Payments
+                    </Button>
+                  </>
+                )}
+                <Button size="sm" variant={data.organization.allowGatewayPayments ? 'outline' : 'primary'} disabled={paying} onClick={() => handlePayOnline('upi')}>
+                  Confirm UPI Payment
                 </Button>
-                <Button size="sm" variant="outline" disabled={paying} onClick={() => handlePayOnline('zoho_payments')}>
-                  Zoho Payments
-                </Button>
-                <Button size="sm" variant="outline" disabled={paying} onClick={() => handlePayOnline('upi')}>
-                  Instant UPI
+                <Button size="sm" variant="outline" disabled={paying} onClick={() => handlePayOnline('bank_transfer')}>
+                  Bank Transfer Paid
                 </Button>
               </>
             ) : (
@@ -269,6 +392,14 @@ export const PublicSharePage: React.FC<{ token: string }> = ({ token }) => {
             )}
           </div>
         </Card>
+
+        {data.invoice.balanceDue > 0 && (
+          <SellerBankUpiCard
+            org={data.organization}
+            amount={data.invoice.balanceDue}
+            invoiceNumber={data.invoice.invoiceNumber}
+          />
+        )}
 
         <InvoicePreviewSheet
           org={data.organization}
@@ -464,7 +595,7 @@ const CustomerPortalWorkspace: React.FC<{
     }
   };
 
-  const handlePayInvoice = async (inv: InvoiceRecord, mode: 'payu' | 'zoho_payments' | 'upi') => {
+  const handlePayInvoice = async (inv: InvoiceRecord, mode: 'payu' | 'zoho_payments' | 'upi' | 'bank_transfer') => {
     setPayingInvoiceId(inv.id);
     try {
       if (mode === 'payu' || mode === 'zoho_payments') {
@@ -484,7 +615,7 @@ const CustomerPortalWorkspace: React.FC<{
       const resp = await fetch(`${apiBase}/invoices/${inv.id}/pay`, {
         method: 'POST',
         headers: portalHeaders(true),
-        body: JSON.stringify({ mode: 'upi' }),
+        body: JSON.stringify({ mode }),
       });
       const resBody = (await resp.json()) as { error?: string };
       if (!resp.ok) throw new Error(resBody.error || 'Payment verification failed');
@@ -969,9 +1100,13 @@ const CustomerPortalWorkspace: React.FC<{
                               <Button
                                 size="sm"
                                 disabled={payingInvoiceId === inv.id}
-                                onClick={() => handlePayInvoice(inv, 'payu')}
+                                onClick={() =>
+                                  data.organization.allowGatewayPayments
+                                    ? handlePayInvoice(inv, 'payu')
+                                    : openInvoicePreview(inv)
+                                }
                               >
-                                Pay Now
+                                {data.organization.allowGatewayPayments ? 'Pay Now' : 'Pay via UPI / Bank'}
                               </Button>
                             )}
                           </div>
@@ -1273,33 +1408,53 @@ const CustomerPortalWorkspace: React.FC<{
                 </Button>
                 {previewInvoice.balanceDue > 0 && previewInvoice.status !== 'void' && (
                   <>
+                    {Boolean(data.organization.allowGatewayPayments) && (
+                      <>
+                        <Button
+                          size="sm"
+                          disabled={payingInvoiceId === previewInvoice.id}
+                          onClick={() => handlePayInvoice(previewInvoice, 'payu')}
+                        >
+                          Pay via PayU
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={payingInvoiceId === previewInvoice.id}
+                          onClick={() => handlePayInvoice(previewInvoice, 'zoho_payments')}
+                        >
+                          Zoho Payments
+                        </Button>
+                      </>
+                    )}
                     <Button
                       size="sm"
-                      disabled={payingInvoiceId === previewInvoice.id}
-                      onClick={() => handlePayInvoice(previewInvoice, 'payu')}
-                    >
-                      Pay via PayU
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={payingInvoiceId === previewInvoice.id}
-                      onClick={() => handlePayInvoice(previewInvoice, 'zoho_payments')}
-                    >
-                      Zoho Payments
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
+                      variant={data.organization.allowGatewayPayments ? 'outline' : 'primary'}
                       disabled={payingInvoiceId === previewInvoice.id}
                       onClick={() => handlePayInvoice(previewInvoice, 'upi')}
                     >
-                      Instant UPI
+                      Confirm UPI Payment
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={payingInvoiceId === previewInvoice.id}
+                      onClick={() => handlePayInvoice(previewInvoice, 'bank_transfer')}
+                    >
+                      Bank Transfer Paid
                     </Button>
                   </>
                 )}
               </div>
             </div>
+
+            {previewInvoice.balanceDue > 0 && previewInvoice.status !== 'void' && (
+              <SellerBankUpiCard
+                org={data.organization}
+                amount={previewInvoice.balanceDue}
+                invoiceNumber={previewInvoice.invoiceNumber}
+              />
+            )}
 
             <InvoicePreviewSheet
               org={data.organization}
@@ -1598,7 +1753,7 @@ export const ClientLoginPortal: React.FC<{ onBackToLanding: () => void }> = ({ o
                       Direct Online Payments
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      Settle open balances immediately via PayU India, Zoho Payments, or UPI QR with auto-receipts.
+                      Settle open balances immediately via your supplier&rsquo;s Bank Transfer details or UPI QR with auto-receipts.
                     </div>
                   </div>
                 </div>

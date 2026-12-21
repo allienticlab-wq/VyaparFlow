@@ -1,6 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
 import { and, eq } from 'drizzle-orm';
-import { adminAuth } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { orgMembers, users } from '../db/schema.ts';
 import { verifySessionToken } from '../server/crypto-utils.ts';
@@ -12,12 +11,14 @@ export interface AuthUser {
   email?: string;
   name?: string;
   picture?: string;
-  authMethod: 'password' | 'firebase';
+  isPlatformAdmin: boolean;
+  authMethod: 'password';
 }
 
 export interface AuthRequest extends Request {
   user?: AuthUser;
   dbUserId?: number;
+  isPlatformAdmin?: boolean;
   orgId?: number;
   orgRole?: OrgRole;
 }
@@ -41,74 +42,51 @@ export const requireAuth = async (
     return;
   }
   const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Unauthorized: Empty token' });
+  if (!token || !token.startsWith('vf1.')) {
+    res.status(401).json({ error: 'Unauthorized: Invalid session token. Please sign in with Email and Password.' });
     return;
   }
 
   try {
-    // 1. Check server-signed Email/Password session token first
-    if (token.startsWith('vf1.')) {
-      const payload = verifySessionToken(token);
-      if (!payload) {
-        res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-        return;
-      }
-      const [dbUser] = await db.select().from(users).where(eq(users.id, payload.userId));
-      if (!dbUser || !dbUser.isActive) {
-        res.status(403).json({ error: 'Account is disabled or not found.' });
-        return;
-      }
-      req.user = {
-        uid: dbUser.uid,
-        email: dbUser.email,
-        name: dbUser.name,
-        picture: dbUser.avatarUrl,
-        authMethod: 'password',
-      };
-      req.dbUserId = dbUser.id;
-      next();
+    const payload = verifySessionToken(token);
+    if (!payload) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
       return;
     }
-
-    // 2. Otherwise verify Firebase ID token (Google Sign-In)
-    const decoded = await adminAuth.verifyIdToken(token);
-    const email = decoded.email ?? '';
-    const name = decoded.name ?? email.split('@')[0] ?? 'User';
-
-    const upserted = await db
-      .insert(users)
-      .values({
-        uid: decoded.uid,
-        email,
-        name,
-        avatarUrl: decoded.picture ?? '',
-      })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: { email, name },
-      })
-      .returning();
-
-    const dbUser = upserted[0];
+    const [dbUser] = await db.select().from(users).where(eq(users.id, payload.userId));
     if (!dbUser || !dbUser.isActive) {
-      res.status(403).json({ error: 'Account has been deactivated by an administrator.' });
+      res.status(403).json({ error: 'Account is disabled or not found.' });
       return;
     }
-
     req.user = {
-      uid: decoded.uid,
-      email: decoded.email,
-      name: decoded.name,
-      picture: decoded.picture,
-      authMethod: 'firebase',
+      uid: dbUser.uid,
+      email: dbUser.email,
+      name: dbUser.name,
+      picture: dbUser.avatarUrl,
+      isPlatformAdmin: Boolean(dbUser.isPlatformAdmin),
+      authMethod: 'password',
     };
     req.dbUserId = dbUser.id;
+    req.isPlatformAdmin = Boolean(dbUser.isPlatformAdmin);
     next();
   } catch (error) {
     console.error('Error verifying auth token:', error);
     res.status(401).json({ error: 'Unauthorized: Invalid token' });
   }
+};
+
+export const requirePlatformAdmin = (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): void => {
+  if (!req.isPlatformAdmin) {
+    res.status(403).json({
+      error: 'Forbidden: PayU, Zoho Payments, and platform settings are restricted to the Platform Admin.',
+    });
+    return;
+  }
+  next();
 };
 
 export const requireOrgAccess = (minRole: OrgRole = 'Viewer') => {

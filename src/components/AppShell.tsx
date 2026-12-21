@@ -175,6 +175,7 @@ export const AppShell: React.FC<{
   onNavigate: (view: NavView, invoiceId?: number) => void;
   userEmail: string;
   userName: string;
+  isPlatformAdmin?: boolean;
   darkMode: boolean;
   onToggleDark: () => void;
   effectiveRole: OrgRole;
@@ -191,6 +192,7 @@ export const AppShell: React.FC<{
   onNavigate,
   userEmail,
   userName,
+  isPlatformAdmin = false,
   darkMode,
   onToggleDark,
   effectiveRole,
@@ -199,6 +201,10 @@ export const AppShell: React.FC<{
   pendingPosCount,
   children,
 }) => {
+  const visibleNavGroups = NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => item.id !== 'admin' || isPlatformAdmin),
+  }));
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
@@ -281,7 +287,7 @@ export const AppShell: React.FC<{
         </div>
 
         <nav className="flex-1 space-y-5 px-3 py-2" aria-label="Primary Navigation">
-          {NAV_GROUPS.map((group) => (
+          {visibleNavGroups.map((group) => (
             <div key={group.label}>
               <div className="px-2.5 pb-1.5 text-[11px] font-semibold tracking-wider text-slate-400 dark:text-slate-500">
                 {lang === 'hi' ? (GROUP_LABELS_HI[group.label] || group.label) : group.label}
@@ -654,7 +660,7 @@ export const AppShell: React.FC<{
               No matching records found.
             </Command.Empty>
             <Command.Group heading="Modules" className="text-xs font-semibold text-slate-400 px-2">
-              {NAV_GROUPS.flatMap((g) => g.items).map((nav) => (
+              {visibleNavGroups.flatMap((g) => g.items).map((nav) => (
                 <Command.Item
                   key={nav.id}
                   onSelect={() => {

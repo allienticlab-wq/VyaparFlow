@@ -18,7 +18,6 @@ import { toast } from 'sonner';
 import {
   loginWithEmailPassword,
   registerWithEmailPassword,
-  signInWithGoogle,
   type CommercialRegisterPayload,
 } from '../lib/firebase.ts';
 import { formatINR, validateGSTIN } from '../shared/gst.ts';
@@ -34,18 +33,6 @@ import { FreeInvoiceGeneratorModal } from './FreeInvoiceGeneratorModal.tsx';
 import { INVOICE_TEMPLATES, InvoicePreviewSheet, type PreviewDocumentData } from './InvoicePreviewTemplates.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 import { Button, Input } from './ui/primitives.tsx';
-
-export interface PendingGoogleOnboarding {
-  businessName: string;
-  legalName?: string;
-  gstin?: string;
-  city?: string;
-  phone?: string;
-  upiVpa?: string;
-  planId: PlanId;
-  billingCycle: BillingCycle;
-  includeDemoData?: boolean;
-}
 
 type FeatureSuiteKey = 'billing' | 'einvoice' | 'inventory' | 'payments' | 'import' | 'reports';
 
@@ -283,9 +270,10 @@ const SAMPLE_PARTY_INTER: Party = {
 };
 
 export const CommercialLandingPage: React.FC<{
-  onSetPendingGoogleOnboarding: (payload: PendingGoogleOnboarding | null) => void;
+  onOpenSignIn?: () => void;
+  onOpenSignup?: (prefillEmail?: string) => void;
   onOpenClientPortal?: () => void;
-}> = ({ onSetPendingGoogleOnboarding, onOpenClientPortal }) => {
+}> = ({ onOpenSignIn, onOpenSignup, onOpenClientPortal }) => {
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('annual');
   const [signInOpen, setSignInOpen] = useState(false);
   const [registerOpen, setRegisterOpen] = useState(false);
@@ -382,6 +370,10 @@ export const CommercialLandingPage: React.FC<{
   );
 
   const openTrialFlow = (planId: PlanId = 'growth', cycle: BillingCycle = billingCycle, prefillEmail?: string) => {
+    if (onOpenSignup) {
+      onOpenSignup(prefillEmail?.trim() || undefined);
+      return;
+    }
     setSelectedPlan(planId);
     setRegCycle(cycle);
     if (prefillEmail && prefillEmail.trim()) {
@@ -390,6 +382,14 @@ export const CommercialLandingPage: React.FC<{
     setRegStep(1);
     setSignInOpen(false);
     setRegisterOpen(true);
+  };
+
+  const openSignInFlow = () => {
+    if (onOpenSignIn) {
+      onOpenSignIn();
+      return;
+    }
+    setSignInOpen(true);
   };
 
   const handleHeroQuickStart = (e: React.FormEvent) => {
@@ -401,26 +401,11 @@ export const CommercialLandingPage: React.FC<{
     e.preventDefault();
     setAuthBusy(true);
     try {
-      onSetPendingGoogleOnboarding(null);
       await loginWithEmailPassword(loginEmail.trim(), loginPassword);
       toast.success('Signed in to your workspace');
       setSignInOpen(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Sign in failed');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleGoogleSignInOnly = async () => {
-    setAuthBusy(true);
-    try {
-      onSetPendingGoogleOnboarding(null);
-      await signInWithGoogle();
-      toast.success('Signed in with Google');
-      setSignInOpen(false);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Google sign-in failed');
     } finally {
       setAuthBusy(false);
     }
@@ -451,7 +436,6 @@ export const CommercialLandingPage: React.FC<{
     }
     setAuthBusy(true);
     try {
-      onSetPendingGoogleOnboarding(null);
       const payload: CommercialRegisterPayload = {
         name: fullName.trim(),
         email: workEmail.trim(),
@@ -471,30 +455,6 @@ export const CommercialLandingPage: React.FC<{
       setRegisterOpen(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Registration failed');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleCompleteGoogleRegistration = async () => {
-    setAuthBusy(true);
-    try {
-      onSetPendingGoogleOnboarding({
-        businessName: businessName.trim(),
-        legalName: legalName.trim() || `${businessName.trim()} Pvt Ltd`,
-        gstin: gstin.trim() ? gstin.trim().toUpperCase() : '',
-        city: city.trim() || 'Bengaluru',
-        phone: phone.trim() || undefined,
-        upiVpa: upiVpa.trim() || 'billing@okicici',
-        planId: selectedPlan,
-        billingCycle: regCycle,
-        includeDemoData,
-      });
-      await signInWithGoogle();
-      setRegisterOpen(false);
-    } catch (err) {
-      onSetPendingGoogleOnboarding(null);
-      toast.error(err instanceof Error ? err.message : 'Google registration failed');
     } finally {
       setAuthBusy(false);
     }
@@ -540,7 +500,7 @@ export const CommercialLandingPage: React.FC<{
             )}
             <button
               type="button"
-              onClick={() => setSignInOpen(true)}
+              onClick={openSignInFlow}
               className="hover:text-slate-950 hover:underline underline-offset-4 dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
             >
               Sign In
@@ -560,7 +520,7 @@ export const CommercialLandingPage: React.FC<{
             )}
             <button
               type="button"
-              onClick={() => setSignInOpen(true)}
+              onClick={openSignInFlow}
               className="md:hidden text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap"
             >
               Sign In
@@ -1438,7 +1398,7 @@ export const CommercialLandingPage: React.FC<{
             <button type="button" onClick={() => setInfoModal('terms')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
               Terms
             </button>
-            <button type="button" onClick={() => setSignInOpen(true)} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
+            <button type="button" onClick={openSignInFlow} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
               Sign In
             </button>
           </div>
@@ -1501,16 +1461,6 @@ export const CommercialLandingPage: React.FC<{
                 {authBusy ? 'Signing In...' : 'Sign In with Email & Password'}
               </Button>
             </form>
-
-            <div className="my-4 flex items-center gap-3">
-              <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-              <span className="text-[11px] uppercase tracking-wider text-slate-400">Or</span>
-              <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-            </div>
-
-            <Button type="button" variant="outline" size="lg" className="w-full" onClick={handleGoogleSignInOnly} disabled={authBusy}>
-              <span>Continue with Google</span>
-            </Button>
 
             <p className="mt-4 text-center text-xs text-slate-500">
               New to VyaparFlow?{' '}
@@ -1854,23 +1804,6 @@ export const CommercialLandingPage: React.FC<{
                     {authBusy ? 'Provisioning Workspace...' : 'Create Commercial Account'}
                   </Button>
                 </div>
-
-                <div className="flex items-center gap-3 pt-1">
-                  <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-                  <span className="text-[11px] uppercase tracking-wider text-slate-400">Or Register Using Google</span>
-                  <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-                </div>
-
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="lg"
-                  className="w-full"
-                  onClick={handleCompleteGoogleRegistration}
-                  disabled={authBusy}
-                >
-                  <span>Continue with Google for {businessName}</span>
-                </Button>
               </form>
             )}
           </div>

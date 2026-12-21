@@ -53,6 +53,7 @@ export interface Organization {
   reminderConfig: { enabled: boolean; offsets: number[]; quietHoursStart: number; quietHoursEnd: number; maxPerMinute: number };
   currenciesConfig: Array<{ code: string; symbol: string; rateToInr: number }>;
   role?: OrgRole;
+  allowGatewayPayments?: boolean;
 }
 
 export interface Branch {

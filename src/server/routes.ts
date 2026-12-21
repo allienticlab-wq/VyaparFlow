@@ -35,7 +35,7 @@ import {
   users,
   warehouses,
 } from '../db/schema.ts';
-import { requireAuth, requireOrgAccess, type AuthRequest } from '../middleware/auth.ts';
+import { requireAuth, requireOrgAccess, requirePlatformAdmin, type AuthRequest } from '../middleware/auth.ts';
 import {
   calculateInvoiceTotals,
   formatINR,
@@ -45,15 +45,28 @@ import {
 } from '../shared/gst.ts';
 import { getPlanPriceInr, type BillingCycle, type PlanId } from '../shared/plans.ts';
 import { computeGstr3b } from '../shared/gstr3b.ts';
+import {
+  buildGstnGstr1Payload,
+  validateGstr1ForGstn,
+  type GstnFilingStage,
+  type GstnSyncHistoryEntry,
+} from '../shared/gstn-gstr1.ts';
 import { escapeHtml } from '../shared/scheduler-utils.ts';
 import {
   encryptSecret,
   hashPassword,
+  maskSecret,
   signClientSessionToken,
   signSessionToken,
   verifyClientSessionToken,
   verifyPassword,
 } from './crypto-utils.ts';
+import {
+  assertSafeGstnBaseUrl,
+  performGstnAuthTokenHandshake,
+  performGstnOtpRequest,
+  validateGstnBaseUrlSyntax,
+} from './gstn-client.ts';
 import { dispatchEmail, processEmailJobQueue, scheduleInvoiceReminders } from './mailer.ts';
 import {
   buildPayuCheckoutSession,
@@ -189,6 +202,14 @@ async function requireClientAuth(req: ClientAuthRequest, res: Response, next: Ne
   next();
 }
 
+// Helper to check if an organization belongs to a Platform Admin (PayU & Zoho Payments allowed)
+async function isOrgOwnedByPlatformAdmin(orgId: number): Promise<boolean> {
+  const [org] = await db.select({ ownerUserId: organizations.ownerUserId }).from(organizations).where(eq(organizations.id, orgId));
+  if (!org) return false;
+  const [owner] = await db.select({ isPlatformAdmin: users.isPlatformAdmin }).from(users).where(eq(users.id, org.ownerUserId));
+  return Boolean(owner?.isPlatformAdmin);
+}
+
 async function loadSanitizedPortalData(party: typeof parties.$inferSelect) {
   const [org] = await db.select().from(organizations).where(eq(organizations.id, party.orgId));
   if (!org) return null;
@@ -228,8 +249,13 @@ async function loadSanitizedPortalData(party: typeof parties.$inferSelect) {
     linesByInv.set(line.invoiceId, arr);
   }
 
+  const allowGatewayPayments = await isOrgOwnedByPlatformAdmin(org.id);
+
   return {
-    organization: sanitizePortalOrg(org),
+    organization: {
+      ...sanitizePortalOrg(org),
+      allowGatewayPayments,
+    },
     party: sanitizeParty(party),
     invoices: visibleInvoices.map((inv) => ({
       ...inv,
@@ -273,6 +299,9 @@ async function initiatePortalInvoiceSdk(
   if (!inv || inv.status === 'draft' || inv.status === 'void' || inv.balanceDue <= 0) {
     return null;
   }
+  if (!(await isOrgOwnedByPlatformAdmin(inv.orgId))) {
+    return 'forbidden' as const;
+  }
   const integrations = await getResolvedOrgIntegrations(inv.orgId);
   if (provider === 'payu') {
     const session = buildPayuCheckoutSession({
@@ -312,8 +341,15 @@ async function payPortalInvoice(
   if (!inv || inv.status === 'draft' || inv.status === 'void' || inv.balanceDue <= 0) {
     return null;
   }
-  const modeStr = String(rawMode || 'payu');
-  const mode = modeStr === 'zoho_payments' || modeStr === 'upi' ? modeStr : 'payu';
+  const modeStr = String(rawMode || 'upi');
+  const allowGateway = await isOrgOwnedByPlatformAdmin(inv.orgId);
+  if ((modeStr === 'payu' || modeStr === 'zoho_payments') && !allowGateway) {
+    return 'forbidden' as const;
+  }
+  const mode =
+    modeStr === 'zoho_payments' || modeStr === 'payu' || modeStr === 'bank_transfer' || modeStr === 'upi'
+      ? modeStr
+      : 'upi';
   const payAmt = inv.balanceDue;
 
   await db
@@ -479,7 +515,128 @@ export function createApiRouter(): Router {
     };
   }
 
-  // ---------------- EMAIL ID + PASSWORD AUTH ----------------
+  // ---------------- FIRST-TIME PLATFORM ADMIN SETUP & EMAIL/PASSWORD AUTH ----------------
+  router.get('/auth/setup-status', async (_req, res: Response) => {
+    try {
+      const admins = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.isPlatformAdmin, true))
+        .limit(1);
+      const adminExists = admins.length > 0;
+      res.json({ setupRequired: !adminExists, adminExists });
+    } catch (err) {
+      console.error('Setup status error:', err);
+      res.status(500).json({ error: 'Unable to check setup status' });
+    }
+  });
+
+  router.post('/auth/setup-admin', async (req, res: Response) => {
+    const schema = z.object({
+      name: z.string().min(2),
+      email: z.string().email(),
+      password: z.string().min(6),
+      businessName: z.string().min(2),
+      legalName: z.string().optional(),
+      gstin: z.string().optional(),
+      city: z.string().optional(),
+      phone: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid admin setup details (min 6 char password)' });
+      return;
+    }
+    if (parsed.data.gstin && parsed.data.gstin.trim()) {
+      const gstCheck = validateGSTIN(parsed.data.gstin.trim());
+      if (!gstCheck.valid) {
+        res.status(400).json({ error: gstCheck.error });
+        return;
+      }
+    }
+
+    try {
+      const createdAdmin = await db.transaction(async (tx) => {
+        const existingAdmins = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.isPlatformAdmin, true))
+          .limit(1);
+        if (existingAdmins.length > 0) {
+          return null;
+        }
+        const normalizedEmail = parsed.data.email.trim().toLowerCase();
+        const passHash = hashPassword(parsed.data.password);
+        const [existingUser] = await tx.select().from(users).where(eq(users.email, normalizedEmail));
+        if (existingUser) {
+          const [updated] = await tx
+            .update(users)
+            .set({
+              name: parsed.data.name.trim(),
+              passwordHash: passHash,
+              isPlatformAdmin: true,
+              isActive: true,
+              lastLoginAt: new Date(),
+            })
+            .where(eq(users.id, existingUser.id))
+            .returning();
+          return updated;
+        }
+        const uid = `adm_${crypto.randomBytes(10).toString('hex')}`;
+        const [inserted] = await tx
+          .insert(users)
+          .values({
+            uid,
+            email: normalizedEmail,
+            name: parsed.data.name.trim(),
+            passwordHash: passHash,
+            isPlatformAdmin: true,
+            isActive: true,
+            lastLoginAt: new Date(),
+          })
+          .returning();
+        return inserted;
+      });
+
+      if (!createdAdmin) {
+        res.status(409).json({ error: 'Platform Admin has already been configured. Please sign in.' });
+        return;
+      }
+
+      await ensureUserSeeded(createdAdmin.id, createdAdmin.email, createdAdmin.name, {
+        businessName: parsed.data.businessName,
+        legalName: parsed.data.legalName,
+        gstin: parsed.data.gstin,
+        city: parsed.data.city,
+        phone: parsed.data.phone,
+        planId: 'enterprise',
+        billingCycle: 'annual',
+        includeDemoData: false,
+      });
+
+      const token = signSessionToken({
+        uid: createdAdmin.uid,
+        userId: createdAdmin.id,
+        email: createdAdmin.email,
+        name: createdAdmin.name,
+      });
+
+      res.status(201).json({
+        token,
+        user: {
+          id: createdAdmin.id,
+          uid: createdAdmin.uid,
+          email: createdAdmin.email,
+          name: createdAdmin.name,
+          isPlatformAdmin: true,
+        },
+      });
+    } catch (err) {
+      console.error('Admin setup error:', err);
+      res.status(500).json({ error: 'Failed to complete first-time admin setup' });
+    }
+  });
+
   router.post('/auth/register', async (req, res: Response) => {
     const schema = z.object({
       name: z.string().min(2),
@@ -491,6 +648,15 @@ export function createApiRouter(): Router {
       gstin: z.string().optional(),
       city: z.string().optional(),
       upiVpa: z.string().optional(),
+      upiPayeeName: z.string().optional(),
+      bankDetails: z
+        .object({
+          bankName: z.string().max(120).optional(),
+          accountNo: z.string().max(40).optional(),
+          ifsc: z.string().max(20).optional(),
+          branch: z.string().max(120).optional(),
+        })
+        .optional(),
       planId: z.enum(['starter', 'growth', 'enterprise']).optional(),
       billingCycle: z.enum(['monthly', 'annual']).optional(),
       includeDemoData: z.boolean().optional(),
@@ -552,6 +718,8 @@ export function createApiRouter(): Router {
         city: parsed.data.city,
         phone: parsed.data.phone,
         upiVpa: parsed.data.upiVpa,
+        upiPayeeName: parsed.data.upiPayeeName,
+        bankDetails: parsed.data.bankDetails,
         planId: parsed.data.planId,
         billingCycle: parsed.data.billingCycle,
         includeDemoData: parsed.data.includeDemoData,
@@ -570,6 +738,7 @@ export function createApiRouter(): Router {
           uid: userRow.uid,
           email: userRow.email,
           name: userRow.name,
+          isPlatformAdmin: Boolean(userRow.isPlatformAdmin),
         },
       });
     } catch (err) {
@@ -694,6 +863,7 @@ export function createApiRouter(): Router {
           uid: userRow.uid,
           email: userRow.email,
           name: userRow.name,
+          isPlatformAdmin: Boolean(userRow.isPlatformAdmin),
         },
       });
     } catch (err) {
@@ -758,6 +928,7 @@ export function createApiRouter(): Router {
             name: userRow.name,
             avatarUrl: userRow.avatarUrl,
             alertPrefs: userRow.alertPrefs,
+            isPlatformAdmin: Boolean(userRow.isPlatformAdmin),
             hasPassword: Boolean(userRow.passwordHash),
           }
         : null;
@@ -1286,12 +1457,12 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- ADMIN PORTAL: USERS, API INTEGRATIONS & SERIES ----------------
-  router.get('/admin/integrations', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+  router.get('/admin/integrations', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const masked = await getMaskedOrgIntegrations(req.orgId!);
     res.json(masked);
   });
 
-  router.put('/admin/integrations', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+  router.put('/admin/integrations', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       payuEnabled: z.boolean().optional(),
       payuMode: z.enum(['sandbox', 'live']).optional(),
@@ -1381,7 +1552,7 @@ export function createApiRouter(): Router {
     res.json(await getMaskedOrgIntegrations(orgId));
   });
 
-  router.post('/admin/integrations/test-sdk', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+  router.post('/admin/integrations/test-sdk', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       target: z.enum(['payu', 'zoho_payments', 'email', 'irp']),
     });
@@ -2759,11 +2930,17 @@ export function createApiRouter(): Router {
   router.post('/payment-links', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       invoiceId: z.number().int(),
-      provider: z.enum(['payu', 'zoho_payments', 'upi']).default('payu'),
+      provider: z.enum(['payu', 'zoho_payments', 'upi']).default('upi'),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid payment link request' });
+      return;
+    }
+    if ((parsed.data.provider === 'payu' || parsed.data.provider === 'zoho_payments') && !req.isPlatformAdmin) {
+      res.status(403).json({
+        error: 'PayU and Zoho Payments are reserved for Platform Admin billing. Create a Direct UPI link instead.',
+      });
       return;
     }
     const [inv] = await db.select().from(invoices).where(and(eq(invoices.id, parsed.data.invoiceId), eq(invoices.orgId, req.orgId!)));
@@ -2784,8 +2961,8 @@ export function createApiRouter(): Router {
     res.status(201).json(link);
   });
 
-  // Easy PayU & Zoho Payments SDK Checkout Initiation + Verification
-  router.post('/payments/sdk/initiate', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
+  // Easy PayU & Zoho Payments SDK Checkout Initiation + Verification (Platform Admin ONLY)
+  router.post('/payments/sdk/initiate', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       invoiceId: z.number().int(),
       provider: z.enum(['payu', 'zoho_payments']),
@@ -2837,7 +3014,7 @@ export function createApiRouter(): Router {
     res.json({ invoiceNumber: inv.invoiceNumber, ...session });
   });
 
-  router.post('/payments/sdk/verify', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
+  router.post('/payments/sdk/verify', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       invoiceId: z.number().int(),
       provider: z.enum(['payu', 'zoho_payments']),
@@ -3449,6 +3626,648 @@ export function createApiRouter(): Router {
     });
   });
 
+  // Helper to read persisted GSTR-1 GSTN sync entries from audit_logs
+  const loadGstr1SyncHistory = async (orgId: number): Promise<GstnSyncHistoryEntry[]> => {
+    const rows = await db
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.orgId, orgId), eq(auditLogs.entityType, 'gstr1_filing')))
+      .orderBy(desc(auditLogs.id));
+
+    return rows.slice(0, 30).map((r) => {
+      const d = (r.details || {}) as Record<string, unknown>;
+      const actionRaw = String(d['action'] || 'save');
+      const action: 'save' | 'submit' | 'file' =
+        actionRaw === 'file' ? 'file' : actionRaw === 'submit' ? 'submit' : 'save';
+      const stageRaw = String(d['stage'] || (action === 'file' ? 'filed' : action === 'submit' ? 'submitted' : 'saved'));
+      const stage: GstnFilingStage =
+        stageRaw === 'filed' ? 'filed' : stageRaw === 'submitted' ? 'submitted' : 'saved';
+      const statusRaw = String(d['statusCode'] || '1');
+      const statusCode: '1' | 'PE' | 'ER' =
+        statusRaw === 'PE' ? 'PE' : statusRaw === 'ER' ? 'ER' : '1';
+      return {
+        id: r.id,
+        period: String(d['period'] || 'all'),
+        fp: String(d['fp'] || ''),
+        action,
+        stage,
+        statusCode,
+        referenceId: String(d['referenceId'] || ''),
+        ackNumber: String(d['ackNumber'] || ''),
+        mode: d['mode'] === 'live' ? 'live' : 'sandbox',
+        payloadHash: String(d['payloadHash'] || ''),
+        actorEmail: r.actorEmail,
+        createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+        b2bCount: Number(d['b2bCount'] || 0),
+        b2csCount: Number(d['b2csCount'] || 0),
+        cdnrCount: Number(d['cdnrCount'] || 0),
+        hsnCount: Number(d['hsnCount'] || 0),
+        totalTaxable: Number(d['totalTaxable'] || 0),
+        totalTax: Number(d['totalTax'] || 0),
+        warningCount: Number(d['warningCount'] || 0),
+        message: String(d['message'] || ''),
+      };
+    });
+  };
+
+  // ---------------- GSTN SANDBOX CREDENTIALS & TOKEN AUTH ----------------
+  const loadGstnAuthHistory = async (orgId: number) => {
+    const logs = await db
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.orgId, orgId), eq(auditLogs.entityType, 'gstn_auth')))
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(15);
+
+    return logs.map((row) => {
+      const d = (row.details || {}) as Record<string, unknown>;
+      return {
+        id: row.id,
+        action: row.action,
+        mode: d['mode'] === 'live' ? ('live' as const) : ('sandbox' as const),
+        status: (['ok', 'failed', 'pending_otp', 'simulated', 'revoked'].includes(String(d['status']))
+          ? String(d['status'])
+          : 'simulated') as 'ok' | 'failed' | 'pending_otp' | 'simulated' | 'revoked',
+        endpointUsed: String(d['endpointUsed'] || ''),
+        httpStatus: typeof d['httpStatus'] === 'number' ? d['httpStatus'] : null,
+        latencyMs: Number(d['latencyMs'] || 0),
+        tokenMasked: String(d['tokenMasked'] || ''),
+        actorEmail: row.actorEmail,
+        createdAt: row.createdAt.toISOString(),
+        message: String(d['message'] || ''),
+      };
+    });
+  };
+
+  const buildGstnSettingsResponse = async (orgId: number) => {
+    const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
+    const [row] = await db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId));
+    const masked = await getMaskedOrgIntegrations(orgId);
+    const authHistory = await loadGstnAuthHistory(orgId);
+    const usingEnvFallback = Boolean(
+      (!row?.gstnClientId && (row?.irpClientId || process.env['GSTN_CLIENT_ID'] || process.env['IRP_CLIENT_ID'])) ||
+        (!row?.gstnBaseUrl && process.env['GSTN_SANDBOX_BASE_URL']),
+    );
+    return {
+      gstnEnabled: masked.gstnEnabled,
+      gstnMode: masked.gstnMode,
+      gstnBaseUrl: masked.gstnBaseUrl,
+      gstnUsername: masked.gstnUsername,
+      gstnClientId: masked.gstnClientId,
+      hasGstnClientSecret: masked.hasGstnClientSecret,
+      gstnClientSecretMasked: masked.gstnClientSecretMasked,
+      hasGstnAppKey: masked.hasGstnAppKey,
+      gstnAppKeyMasked: masked.gstnAppKeyMasked,
+      hasGstnAuthToken: masked.hasGstnAuthToken,
+      gstnAuthTokenMasked: masked.gstnAuthTokenMasked,
+      gstnTokenActive: masked.gstnTokenActive,
+      gstnTokenExpiresAt: masked.gstnTokenExpiresAt,
+      gstnLastAuthStatus: masked.gstnLastAuthStatus,
+      gstnLastAuthAt: masked.gstnLastAuthAt,
+      gstnLastAuthMessage: masked.gstnLastAuthMessage,
+      gstnLastAuthLatencyMs: masked.gstnLastAuthLatencyMs,
+      orgGstin: org?.gstin ?? '',
+      orgStateCode: org?.stateCode ?? '29',
+      usingEnvFallback,
+      authHistory,
+    };
+  };
+
+  router.get('/settings/gstn', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    res.json(await buildGstnSettingsResponse(req.orgId!));
+  });
+
+  router.put('/settings/gstn', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      gstnEnabled: z.boolean().optional(),
+      gstnMode: z.enum(['sandbox', 'live']).optional(),
+      gstnBaseUrl: z.string().max(300).optional(),
+      gstnUsername: z.string().max(80).optional(),
+      gstnClientId: z.string().max(160).optional(),
+      gstnClientSecret: z.string().max(300).optional(),
+      clearClientSecret: z.boolean().optional(),
+      gstnAppKey: z.string().max(500).optional(),
+      clearAppKey: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid GSTN settings payload.' });
+      return;
+    }
+
+    const d = parsed.data;
+    let normalizedBaseUrl: string | undefined;
+    if (d.gstnBaseUrl !== undefined) {
+      const check = validateGstnBaseUrlSyntax(d.gstnBaseUrl);
+      if (!check.ok) {
+        res.status(400).json({ error: check.error || 'Invalid GSTN endpoint URL.' });
+        return;
+      }
+      normalizedBaseUrl = check.normalizedUrl;
+    }
+
+    const orgId = req.orgId!;
+    const [existing] = await db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId));
+
+    const values = {
+      gstnEnabled: d.gstnEnabled ?? existing?.gstnEnabled ?? true,
+      gstnMode: d.gstnMode ?? existing?.gstnMode ?? 'sandbox',
+      gstnBaseUrl: normalizedBaseUrl !== undefined ? normalizedBaseUrl : existing?.gstnBaseUrl ?? '',
+      gstnUsername: d.gstnUsername !== undefined ? d.gstnUsername.trim() : existing?.gstnUsername ?? '',
+      gstnClientId: d.gstnClientId !== undefined ? d.gstnClientId.trim() : existing?.gstnClientId ?? '',
+      gstnClientSecretEnc: d.clearClientSecret
+        ? ''
+        : d.gstnClientSecret && !d.gstnClientSecret.includes('••')
+          ? encryptSecret(d.gstnClientSecret.trim())
+          : existing?.gstnClientSecretEnc ?? '',
+      gstnAppKeyEnc: d.clearAppKey
+        ? ''
+        : d.gstnAppKey && !d.gstnAppKey.includes('••')
+          ? encryptSecret(d.gstnAppKey.trim())
+          : existing?.gstnAppKeyEnc ?? '',
+      updatedAt: new Date(),
+    };
+
+    if (existing) {
+      await db.update(orgIntegrations).set(values).where(eq(orgIntegrations.id, existing.id));
+    } else {
+      await db.insert(orgIntegrations).values({ orgId, ...values });
+    }
+
+    await logAudit(req, orgId, 'GSTN_CREDENTIALS_UPDATED', 'gstn_auth', orgId, {
+      mode: values.gstnMode,
+      status: 'simulated',
+      endpointUsed: values.gstnBaseUrl || 'Sandbox Simulator',
+      message: `Updated GSTN configuration (${values.gstnMode.toUpperCase()} mode${values.gstnBaseUrl ? ', custom HTTPS endpoint set' : ''}).`,
+    });
+
+    res.json(await buildGstnSettingsResponse(orgId));
+  });
+
+  router.post('/settings/gstn/request-otp', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      username: z.string().max(80).optional(),
+      useLive: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid OTP request payload.' });
+      return;
+    }
+
+    const orgId = req.orgId!;
+    const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
+    if (!org) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    const resolved = await getResolvedOrgIntegrations(orgId);
+    const username = (parsed.data.username ?? resolved.gstnUsername).trim();
+    const liveRequested = Boolean(
+      (parsed.data.useLive ?? resolved.gstnMode === 'live') &&
+        resolved.gstnBaseUrl &&
+        resolved.gstnClientId &&
+        resolved.gstnClientSecret,
+    );
+
+    if (liveRequested && !username) {
+      res.status(400).json({ error: 'GSTN API Username is required before requesting a live OTP.' });
+      return;
+    }
+
+    const result = await performGstnOtpRequest({
+      baseUrl: resolved.gstnBaseUrl,
+      clientId: resolved.gstnClientId,
+      clientSecret: resolved.gstnClientSecret,
+      username: username || org.gstin,
+      gstin: org.gstin,
+      stateCode: org.stateCode,
+      appKey: resolved.gstnAppKey || undefined,
+      liveRequested,
+    });
+
+    const [existing] = await db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId));
+    const statusUpdate = {
+      gstnLastAuthStatus: result.status,
+      gstnLastAuthAt: new Date(),
+      gstnLastAuthMessage: result.message,
+      gstnLastAuthLatencyMs: result.latencyMs,
+      updatedAt: new Date(),
+    };
+    if (existing) {
+      await db.update(orgIntegrations).set(statusUpdate).where(eq(orgIntegrations.id, existing.id));
+    } else {
+      await db.insert(orgIntegrations).values({ orgId, ...statusUpdate });
+    }
+
+    await logAudit(req, orgId, 'GSTN_OTP_REQUESTED', 'gstn_auth', org.gstin, {
+      mode: result.mode,
+      status: result.status,
+      endpointUsed: result.endpointUsed,
+      httpStatus: result.httpStatus ?? null,
+      latencyMs: result.latencyMs,
+      message: result.message,
+    });
+
+    res.status(result.ok ? 200 : 502).json({
+      ok: result.ok,
+      mode: result.mode,
+      status: result.status,
+      httpStatus: result.httpStatus ?? null,
+      latencyMs: result.latencyMs,
+      endpointUsed: result.endpointUsed,
+      message: result.message,
+      settings: await buildGstnSettingsResponse(orgId),
+    });
+  });
+
+  router.post('/settings/gstn/auth-token', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      otp: z.string().max(12).optional(),
+      username: z.string().max(80).optional(),
+      useLive: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid token authentication payload.' });
+      return;
+    }
+
+    const orgId = req.orgId!;
+    const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
+    if (!org) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+    const resolved = await getResolvedOrgIntegrations(orgId);
+    const username = (parsed.data.username ?? resolved.gstnUsername).trim();
+    const otp = (parsed.data.otp || '').trim();
+    const wantsLive = parsed.data.useLive ?? resolved.gstnMode === 'live';
+
+    if (wantsLive && (!resolved.gstnBaseUrl || !resolved.gstnClientId || !resolved.gstnClientSecret)) {
+      res.status(400).json({
+        error: 'Save a valid HTTPS GSTN/GSP Base URL, Client ID, and Client Secret before running live token authentication.',
+      });
+      return;
+    }
+
+    if (otp && !/^\d{6}$/.test(otp)) {
+      res.status(400).json({ error: 'OTP must be a 6-digit numeric code.' });
+      return;
+    }
+
+    const result = await performGstnAuthTokenHandshake({
+      baseUrl: resolved.gstnBaseUrl,
+      clientId: resolved.gstnClientId,
+      clientSecret: resolved.gstnClientSecret,
+      username: username || org.gstin,
+      gstin: org.gstin,
+      stateCode: org.stateCode,
+      otp: otp || undefined,
+      appKey: resolved.gstnAppKey || undefined,
+      liveRequested: wantsLive,
+    });
+
+    const tokenMasked = result.token ? maskSecret(result.token) : '';
+    const [existing] = await db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId));
+    const statusUpdate = {
+      gstnLastAuthStatus: result.status,
+      gstnLastAuthAt: new Date(),
+      gstnLastAuthMessage: result.message,
+      gstnLastAuthLatencyMs: result.latencyMs,
+      ...(result.ok && result.token
+        ? {
+            gstnAuthTokenEnc: encryptSecret(result.token),
+            gstnTokenExpiresAt: result.tokenExpiry ?? new Date(Date.now() + 6 * 60 * 60 * 1000),
+          }
+        : {}),
+      updatedAt: new Date(),
+    };
+    if (existing) {
+      await db.update(orgIntegrations).set(statusUpdate).where(eq(orgIntegrations.id, existing.id));
+    } else {
+      await db.insert(orgIntegrations).values({ orgId, ...statusUpdate });
+    }
+
+    await logAudit(req, orgId, 'GSTN_AUTH_TOKEN_TESTED', 'gstn_auth', org.gstin, {
+      mode: result.mode,
+      status: result.status,
+      endpointUsed: result.endpointUsed,
+      httpStatus: result.httpStatus ?? null,
+      latencyMs: result.latencyMs,
+      tokenMasked,
+      message: result.message,
+    });
+
+    res.status(result.ok ? 200 : 502).json({
+      ok: result.ok,
+      mode: result.mode,
+      status: result.status,
+      httpStatus: result.httpStatus ?? null,
+      latencyMs: result.latencyMs,
+      endpointUsed: result.endpointUsed,
+      tokenMasked,
+      sekMasked: result.sekMasked ?? '',
+      tokenExpiresAt: result.tokenExpiry ? result.tokenExpiry.toISOString() : null,
+      message: result.message,
+      settings: await buildGstnSettingsResponse(orgId),
+    });
+  });
+
+  router.delete('/settings/gstn/auth-token', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const orgId = req.orgId!;
+    const [existing] = await db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId));
+    if (existing) {
+      await db
+        .update(orgIntegrations)
+        .set({
+          gstnAuthTokenEnc: '',
+          gstnTokenExpiresAt: null,
+          gstnLastAuthStatus: '',
+          gstnLastAuthMessage: 'Stored GSTN auth token revoked.',
+          updatedAt: new Date(),
+        })
+        .where(eq(orgIntegrations.id, existing.id));
+    }
+    await logAudit(req, orgId, 'GSTN_AUTH_TOKEN_REVOKED', 'gstn_auth', orgId, {
+      mode: existing?.gstnMode === 'live' ? 'live' : 'sandbox',
+      status: 'revoked',
+      endpointUsed: existing?.gstnBaseUrl || 'Sandbox Simulator',
+      message: 'Revoked stored GSTN filing session token.',
+    });
+    res.json(await buildGstnSettingsResponse(orgId));
+  });
+
+  router.get('/reports/gstr1/gstn-status', requireAuth, requireOrgAccess('Viewer'), async (req: AuthRequest, res: Response) => {
+    const orgId = req.orgId!;
+    const resolved = await getResolvedOrgIntegrations(orgId);
+    const baseUrl = resolved.gstnBaseUrl.trim();
+    const configured = Boolean(resolved.gstnClientId && resolved.gstnClientSecret);
+    const activeMode = resolved.gstnMode === 'live' || resolved.irpMode === 'live' ? 'live' : 'sandbox';
+    const useLiveEndpoint = Boolean(baseUrl && configured && activeMode === 'live');
+    const tokenActive = Boolean(
+      resolved.gstnAuthToken &&
+        resolved.gstnTokenExpiresAt &&
+        new Date(resolved.gstnTokenExpiresAt).getTime() > Date.now(),
+    );
+    const history = await loadGstr1SyncHistory(orgId);
+
+    const latestStageByFp: Record<string, GstnFilingStage> = {};
+    for (const entry of history) {
+      if (entry.fp && !latestStageByFp[entry.fp]) {
+        latestStageByFp[entry.fp] = entry.stage;
+      }
+    }
+
+    res.json({
+      mode: useLiveEndpoint ? 'live' : 'sandbox',
+      configured,
+      tokenActive,
+      tokenExpiresAt: tokenActive ? resolved.gstnTokenExpiresAt : null,
+      username: resolved.gstnUsername,
+      endpointLabel: useLiveEndpoint ? baseUrl : 'GSTN Taxpayer API v1.1 Sandbox',
+      latestStageByFp,
+      history,
+    });
+  });
+
+  router.post('/reports/gstr1/gstn-sync', requireAuth, requireOrgAccess('Accountant'), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      period: z.string().optional().default('all'),
+      action: z.enum(['validate', 'save', 'submit', 'file']),
+      evcOtp: z.string().optional(),
+      gstnUsername: z.string().max(64).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid GSTN sync request payload.' });
+      return;
+    }
+
+    const orgId = req.orgId!;
+    const selectedPeriod = /^\d{4}-\d{2}$/.test(parsed.data.period) ? parsed.data.period : 'all';
+    const action = parsed.data.action;
+
+    const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
+    if (!org) {
+      res.status(404).json({ error: 'Organization not found.' });
+      return;
+    }
+
+    const orgInvoices = await db.select().from(invoices).where(eq(invoices.orgId, orgId));
+    const orgParties = await db.select().from(parties).where(eq(parties.orgId, orgId));
+    const orgNotes = await db.select().from(creditDebitNotes).where(eq(creditDebitNotes.orgId, orgId));
+
+    const inPeriod = (dateStr?: string | null) =>
+      selectedPeriod === 'all' || (Boolean(dateStr) && dateStr!.slice(0, 7) === selectedPeriod);
+
+    const activeInvoices = orgInvoices.filter((i) => i.status !== 'draft' && i.status !== 'void' && inPeriod(i.issueDate));
+    const periodNotes = orgNotes.filter((n) => inPeriod(n.issueDate));
+    const invIds = activeInvoices.map((i) => i.id);
+    const lines = invIds.length > 0 ? await db.select().from(invoiceItems).where(inArray(invoiceItems.invoiceId, invIds)) : [];
+
+    const hsnMap = new Map<string, { hsnSac: string; qty: number; taxable: number; cgst: number; sgst: number; igst: number; cess: number }>();
+    for (const l of lines) {
+      const row = hsnMap.get(l.hsnSac) ?? { hsnSac: l.hsnSac, qty: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, cess: 0 };
+      row.qty += l.quantity;
+      row.taxable += l.taxableValue;
+      row.cgst += l.cgstAmount;
+      row.sgst += l.sgstAmount + l.utgstAmount;
+      row.igst += l.igstAmount;
+      row.cess += l.cessAmount;
+      hsnMap.set(l.hsnSac, row);
+    }
+
+    const now = new Date();
+    const fp =
+      selectedPeriod !== 'all'
+        ? `${selectedPeriod.slice(5, 7)}${selectedPeriod.slice(0, 4)}`
+        : `${String(now.getUTCMonth() + 1).padStart(2, '0')}${now.getUTCFullYear()}`;
+
+    const gstnPayload = buildGstnGstr1Payload({
+      gstin: org.gstin,
+      stateCode: org.stateCode,
+      fp,
+      invoices: activeInvoices,
+      parties: orgParties,
+      notes: periodNotes,
+      hsnRows: Array.from(hsnMap.values()),
+    });
+
+    const validation = validateGstr1ForGstn(gstnPayload);
+    const payloadHash = crypto.createHash('sha256').update(JSON.stringify(gstnPayload)).digest('hex');
+
+    if (action === 'validate') {
+      res.json({
+        action: 'validate',
+        fp,
+        period: selectedPeriod,
+        validation,
+        payloadHash,
+        gstnPayload,
+      });
+      return;
+    }
+
+    if (!validation.valid) {
+      res.status(400).json({
+        error: `Fix ${validation.errors.length} blocking GSTR-1 schema error(s) before syncing with GSTN.`,
+        validation,
+        fp,
+        payloadHash,
+      });
+      return;
+    }
+
+    if (action === 'file') {
+      const otp = (parsed.data.evcOtp || '').trim();
+      if (!/^\d{6}$/.test(otp)) {
+        res.status(400).json({ error: 'Enter a valid 6-digit EVC OTP to complete GSTR-1 filing.' });
+        return;
+      }
+    }
+
+    const resolved = await getResolvedOrgIntegrations(orgId);
+    const baseUrl = resolved.gstnBaseUrl.trim().replace(/\/$/, '');
+    const clientId = resolved.gstnClientId;
+    const clientSecret = resolved.gstnClientSecret;
+    const activeMode = resolved.gstnMode === 'live' || resolved.irpMode === 'live' ? 'live' : 'sandbox';
+    const useLiveEndpoint = Boolean(baseUrl && clientId && clientSecret && activeMode === 'live');
+    const activeAuthToken =
+      resolved.gstnAuthToken &&
+      resolved.gstnTokenExpiresAt &&
+      new Date(resolved.gstnTokenExpiresAt).getTime() > Date.now()
+        ? resolved.gstnAuthToken
+        : '';
+
+    const startedAt = Date.now();
+    let statusCode: '1' | 'PE' | 'ER' = validation.warnings.length > 0 ? 'PE' : '1';
+    let referenceId = crypto.randomUUID().toUpperCase();
+    let ackNumber = '';
+    let mode: 'sandbox' | 'live' = 'sandbox';
+    let message = '';
+
+    if (useLiveEndpoint) {
+      const safe = await assertSafeGstnBaseUrl(baseUrl);
+      if (!safe.ok || !safe.normalizedUrl) {
+        res.status(400).json({ error: safe.error || 'Configured GSTN endpoint URL is not permitted.' });
+        return;
+      }
+      mode = 'live';
+      const actionMap = { save: 'RETSAVE', submit: 'RETSUBMIT', file: 'RETFILE' } as const;
+      const effectiveUsername = parsed.data.gstnUsername?.trim() || resolved.gstnUsername;
+      try {
+        const resp = await fetch(`${safe.normalizedUrl}/returns/gstr1`, {
+          method: action === 'save' ? 'PUT' : 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            clientid: clientId,
+            'client-secret': clientSecret,
+            gstin: org.gstin,
+            ret_period: fp,
+            'state-cd': org.stateCode,
+            'gstn-action': actionMap[action],
+            ...(effectiveUsername ? { username: effectiveUsername } : {}),
+            ...(activeAuthToken ? { 'auth-token': activeAuthToken } : {}),
+          },
+          body: JSON.stringify({
+            action: actionMap[action],
+            fp,
+            gstin: org.gstin,
+            data: gstnPayload,
+            ...(action === 'file' ? { otp: parsed.data.evcOtp?.trim() } : {}),
+          }),
+          signal: AbortSignal.timeout(12_000),
+        });
+        const raw = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!resp.ok) {
+          throw new Error(String(raw['message'] || raw['error'] || `GSTN GSP returned HTTP ${resp.status}`));
+        }
+        referenceId = String(raw['reference_id'] || raw['ref_id'] || referenceId);
+        ackNumber = String(raw['ack_num'] || (action === 'file' ? `AA${org.stateCode}${fp}${Date.now().toString().slice(-6)}` : ''));
+        statusCode = raw['status_cd'] === '0' ? 'ER' : raw['status_cd'] === 'PE' ? 'PE' : '1';
+        message = String(raw['message'] || `GSTR-1 ${actionMap[action]} accepted by GSP gateway.`);
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Unable to reach live GSTN GSP endpoint.',
+        });
+        return;
+      }
+    } else {
+      const code = org.stateCode || '29';
+      if (action === 'save') {
+        message =
+          validation.warnings.length > 0
+            ? `Saved to GSTN Sandbox (PE — ${validation.warnings.length} warning(s) noted). Ready to review or submit.`
+            : `GSTR-1 RETSAVE processed in GSTN Sandbox (${validation.stats.b2bCount} B2B, ${validation.stats.b2csCount} B2CS, ${validation.stats.hsnCount} HSN groups).`;
+      } else if (action === 'submit') {
+        message = `GSTR-1 summary locked and submitted in GSTN Sandbox for period ${fp}. Proceed to EVC filing.`;
+      } else {
+        ackNumber = `AA${code}${fp}${crypto.randomInt(100000, 999999)}`;
+        message = `GSTR-1 filed successfully via EVC verification in GSTN Sandbox (ACK: ${ackNumber}).`;
+      }
+    }
+
+    const stage: GstnFilingStage = action === 'file' ? 'filed' : action === 'submit' ? 'submitted' : 'saved';
+    const processingMs = Date.now() - startedAt;
+
+    await logAudit(
+      req,
+      orgId,
+      action === 'file' ? 'GSTN_GSTR1_FILED' : action === 'submit' ? 'GSTN_GSTR1_SUBMITTED' : 'GSTN_GSTR1_SYNCED',
+      'gstr1_filing',
+      fp,
+      {
+        period: selectedPeriod,
+        fp,
+        action,
+        stage,
+        statusCode,
+        referenceId,
+        ackNumber,
+        mode,
+        payloadHash,
+        processingMs,
+        b2bCount: validation.stats.b2bCount,
+        b2csCount: validation.stats.b2csCount,
+        cdnrCount: validation.stats.cdnrCount,
+        hsnCount: validation.stats.hsnCount,
+        totalTaxable: validation.stats.totalTaxable,
+        totalTax: validation.stats.totalTax,
+        warningCount: validation.warnings.length,
+        message,
+      },
+    );
+
+    const history = await loadGstr1SyncHistory(orgId);
+    const latestStageByFp: Record<string, GstnFilingStage> = {};
+    for (const entry of history) {
+      if (entry.fp && !latestStageByFp[entry.fp]) {
+        latestStageByFp[entry.fp] = entry.stage;
+      }
+    }
+
+    res.json({
+      ok: true,
+      action,
+      stage,
+      statusCode,
+      mode,
+      fp,
+      period: selectedPeriod,
+      referenceId,
+      ackNumber,
+      payloadHash,
+      processingMs,
+      message,
+      validation,
+      gstnPayload,
+      latestStageByFp,
+      history,
+    });
+  });
+
   router.post('/import/items', requireAuth, requireOrgAccess('Staff'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       rows: z.array(
@@ -3518,7 +4337,13 @@ export function createApiRouter(): Router {
       }
       const lines = await db.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, inv.id));
       const [party] = await db.select().from(parties).where(eq(parties.id, inv.partyId));
-      res.json({ docType: 'invoice', organization: org, party, invoice: { ...inv, items: lines } });
+      const allowGatewayPayments = org ? await isOrgOwnedByPlatformAdmin(org.id) : false;
+      res.json({
+        docType: 'invoice',
+        organization: org ? { ...org, allowGatewayPayments } : null,
+        party,
+        invoice: { ...inv, items: lines },
+      });
       return;
     }
     res.status(404).json({ error: 'Unsupported shared document' });
@@ -3545,6 +4370,10 @@ export function createApiRouter(): Router {
     const [inv] = await db.select().from(invoices).where(eq(invoices.id, link.docId));
     if (!inv || inv.balanceDue <= 0) {
       res.status(400).json({ error: 'Invoice is already paid' });
+      return;
+    }
+    if (!(await isOrgOwnedByPlatformAdmin(inv.orgId))) {
+      res.status(403).json({ error: 'This business collects payments via Bank Transfer and UPI QR only.' });
       return;
     }
     const provider = req.body?.provider === 'zoho_payments' ? 'zoho_payments' : 'payu';
@@ -3605,8 +4434,16 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invoice is already paid' });
       return;
     }
-    const rawMode = String(req.body?.mode || 'payu');
-    const mode = rawMode === 'zoho_payments' || rawMode === 'upi' ? rawMode : 'payu';
+    const rawMode = String(req.body?.mode || 'upi');
+    const allowGateway = await isOrgOwnedByPlatformAdmin(inv.orgId);
+    if ((rawMode === 'payu' || rawMode === 'zoho_payments') && !allowGateway) {
+      res.status(403).json({ error: 'This business collects payments via Bank Transfer and UPI QR only.' });
+      return;
+    }
+    const mode =
+      rawMode === 'zoho_payments' || rawMode === 'payu' || rawMode === 'bank_transfer' || rawMode === 'upi'
+        ? rawMode
+        : 'upi';
     const payAmt = inv.balanceDue;
     await db
       .update(invoices)
@@ -3757,6 +4594,10 @@ export function createApiRouter(): Router {
         ? process.env['APP_URL'].replace(/\/$/, '')
         : `${req.protocol}://${req.get('host')}`;
     const session = await initiatePortalInvoiceSdk(req.clientParty!, Number(req.params['invoiceId']), provider, baseUrl);
+    if (session === 'forbidden') {
+      res.status(403).json({ error: 'This business collects payments via Bank Transfer and UPI QR only.' });
+      return;
+    }
     if (!session) {
       res.status(400).json({ error: 'Invoice has no payable balance' });
       return;
@@ -3766,6 +4607,10 @@ export function createApiRouter(): Router {
 
   router.post('/client-portal/invoices/:invoiceId/pay', requireClientAuth, async (req: ClientAuthRequest, res: Response) => {
     const payment = await payPortalInvoice(req.clientParty!, Number(req.params['invoiceId']), req.body?.mode, req.body?.gatewayRef);
+    if (payment === 'forbidden') {
+      res.status(403).json({ error: 'This business collects payments via Bank Transfer and UPI QR only.' });
+      return;
+    }
     if (!payment) {
       res.status(400).json({ error: 'Invoice has no payable balance' });
       return;
@@ -3832,6 +4677,10 @@ export function createApiRouter(): Router {
         ? process.env['APP_URL'].replace(/\/$/, '')
         : `${req.protocol}://${req.get('host')}`;
     const session = await initiatePortalInvoiceSdk(gate.party, Number(req.params['invoiceId']), provider, baseUrl);
+    if (session === 'forbidden') {
+      res.status(403).json({ error: 'This business collects payments via Bank Transfer and UPI QR only.' });
+      return;
+    }
     if (!session) {
       res.status(400).json({ error: 'Invoice has no payable balance' });
       return;
@@ -3848,6 +4697,10 @@ export function createApiRouter(): Router {
       return;
     }
     const payment = await payPortalInvoice(gate.party, Number(req.params['invoiceId']), req.body?.mode, req.body?.gatewayRef);
+    if (payment === 'forbidden') {
+      res.status(403).json({ error: 'This business collects payments via Bank Transfer and UPI QR only.' });
+      return;
+    }
     if (!payment) {
       res.status(400).json({ error: 'Invoice has no payable balance' });
       return;

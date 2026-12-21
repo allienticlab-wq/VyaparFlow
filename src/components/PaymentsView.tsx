@@ -1,4 +1,4 @@
-import { Copy, Link2, Palette, Plus, QrCode, RotateCcw } from 'lucide-react';
+import { Copy, Landmark, Link2, Palette, Plus, QrCode, RotateCcw } from 'lucide-react';
 import React, { useState } from 'react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
@@ -23,8 +23,10 @@ import {
 
 export const PaymentsView: React.FC<{
   workspace: WorkspaceData;
+  isPlatformAdmin?: boolean;
+  onNavigateSettings?: () => void;
   onRefresh: () => void;
-}> = ({ workspace, onRefresh }) => {
+}> = ({ workspace, isPlatformAdmin = false, onNavigateSettings, onRefresh }) => {
   const [modalOpen, setModalOpen] = useState(false);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
@@ -51,7 +53,7 @@ export const PaymentsView: React.FC<{
 
   const [linkForm, setLinkForm] = useState({
     invoiceId: openInvoices[0]?.id ?? 0,
-    provider: 'payu' as 'payu' | 'zoho_payments' | 'upi',
+    provider: 'upi' as 'payu' | 'zoho_payments' | 'upi',
   });
   const [sdkModalOpen, setSdkModalOpen] = useState(false);
   const [sdkSession, setSdkSession] = useState<PaymentSdkSession | null>(null);
@@ -163,7 +165,9 @@ export const PaymentsView: React.FC<{
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          Collect payments easily with PayU India SDK, Zoho Payments SDK, pre-filled UPI QR, or split/manual receipts.
+          {isPlatformAdmin
+            ? 'Collect payments via PayU India SDK, Zoho Payments SDK, Bank Transfer, pre-filled UPI QR, or manual receipts.'
+            : 'Collect payments from your customers directly into your Bank Account or via customizable UPI QR and manual receipts.'}
         </p>
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" onClick={() => setLinkModalOpen(true)}>
@@ -284,8 +288,19 @@ export const PaymentsView: React.FC<{
               <div className="mt-3 font-mono tabular-nums text-xs font-semibold text-slate-900 dark:text-white">
                 {formatINR(upiAmount)}
               </div>
-              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{workspace.organization.upiVpa}</div>
-              {upiInv && upiInv.balanceDue > 0 && (
+              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                {workspace.organization.upiVpa || 'No UPI ID configured yet'}
+              </div>
+              {!workspace.organization.upiVpa && onNavigateSettings && (
+                <button
+                  type="button"
+                  onClick={onNavigateSettings}
+                  className="mt-2 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                >
+                  Add UPI ID in Org Settings
+                </button>
+              )}
+              {isPlatformAdmin && upiInv && upiInv.balanceDue > 0 && (
                 <div className="mt-4 grid w-full grid-cols-2 gap-2">
                   <Button
                     size="sm"
@@ -309,7 +324,85 @@ export const PaymentsView: React.FC<{
           </Card>
 
           <Card className="p-5 space-y-3">
-            <div className="font-display text-sm font-semibold">Active Gateway Links</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-display text-sm font-semibold">
+                <Landmark className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                <span>Direct Bank Transfer Details</span>
+              </div>
+              {onNavigateSettings && (
+                <Button size="sm" variant="ghost" onClick={onNavigateSettings} className="h-7 px-2 text-xs">
+                  Edit
+                </Button>
+              )}
+            </div>
+            {workspace.organization.bankDetails?.accountNo ? (
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">Bank</span>
+                  <span className="font-medium text-slate-900 dark:text-white text-right">
+                    {workspace.organization.bankDetails.bankName || '—'}
+                    {workspace.organization.bankDetails.branch ? ` (${workspace.organization.bankDetails.branch})` : ''}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">Account No.</span>
+                  <span className="flex items-center gap-1.5 font-mono font-semibold text-slate-900 dark:text-white">
+                    <span>{workspace.organization.bankDetails.accountNo}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(workspace.organization.bankDetails.accountNo);
+                        toast.success('Account number copied');
+                      }}
+                      className="text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 cursor-pointer"
+                      title="Copy Account Number"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">IFSC</span>
+                  <span className="flex items-center gap-1.5 font-mono font-semibold text-slate-900 dark:text-white">
+                    <span>{workspace.organization.bankDetails.ifsc || '—'}</span>
+                    {workspace.organization.bankDetails.ifsc && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(workspace.organization.bankDetails.ifsc);
+                          toast.success('IFSC code copied');
+                        }}
+                        className="text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 cursor-pointer"
+                        title="Copy IFSC Code"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">Beneficiary</span>
+                  <span className="font-medium text-slate-900 dark:text-white text-right">
+                    {workspace.organization.upiPayeeName || workspace.organization.legalName || workspace.organization.name}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Add your bank account number and IFSC so customers can pay via NEFT / RTGS / IMPS directly from invoices.
+                </p>
+                {onNavigateSettings && (
+                  <Button size="sm" variant="outline" className="w-full" onClick={onNavigateSettings}>
+                    Add Bank Details in Settings
+                  </Button>
+                )}
+              </div>
+            )}
+          </Card>
+
+          <Card className="p-5 space-y-3">
+            <div className="font-display text-sm font-semibold">Active Payment Links</div>
             {workspace.paymentLinks.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 No active gateway links yet. Create one to share online checkout links.
@@ -400,8 +493,8 @@ export const PaymentsView: React.FC<{
                 <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Mode</label>
                 <Select value={form.mode} onChange={(e) => setForm({ ...form, mode: e.target.value })} className="mt-1">
                   <option value="upi">UPI</option>
-                  <option value="payu">PayU India</option>
-                  <option value="zoho_payments">Zoho Payments</option>
+                  {isPlatformAdmin && <option value="payu">PayU India</option>}
+                  {isPlatformAdmin && <option value="zoho_payments">Zoho Payments</option>}
                   <option value="bank_transfer">NEFT / RTGS / IMPS</option>
                   <option value="cash">Cash</option>
                   <option value="card">Card</option>
@@ -464,9 +557,9 @@ export const PaymentsView: React.FC<{
               onChange={(e) => setLinkForm({ ...linkForm, provider: e.target.value as 'payu' | 'zoho_payments' | 'upi' })}
               className="mt-1"
             >
-              <option value="payu">PayU India SDK (UPI / Cards / Netbanking)</option>
-              <option value="zoho_payments">Zoho Payments SDK</option>
               <option value="upi">Direct UPI QR / Intent</option>
+              {isPlatformAdmin && <option value="payu">PayU India SDK (UPI / Cards / Netbanking)</option>}
+              {isPlatformAdmin && <option value="zoho_payments">Zoho Payments SDK</option>}
             </Select>
           </div>
           <div className="flex justify-end gap-2 pt-2">

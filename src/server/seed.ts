@@ -46,6 +46,8 @@ export interface CommercialOnboardingOptions {
   city?: string;
   phone?: string;
   upiVpa?: string;
+  upiPayeeName?: string;
+  bankDetails?: { bankName?: string; accountNo?: string; ifsc?: string; branch?: string };
   planId?: PlanId;
   billingCycle?: BillingCycle;
   includeDemoData?: boolean;
@@ -140,7 +142,13 @@ export async function ensureUserSeeded(
       logoUrl: '',
       brandColor: '#4f46e5',
       upiVpa,
-      upiPayeeName: tradeName,
+      upiPayeeName: opts?.upiPayeeName?.trim() || tradeName,
+      bankDetails: {
+        bankName: opts?.bankDetails?.bankName?.trim() || '',
+        accountNo: opts?.bankDetails?.accountNo?.trim() || '',
+        ifsc: opts?.bankDetails?.ifsc?.trim().toUpperCase() || '',
+        branch: opts?.bankDetails?.branch?.trim() || '',
+      },
       signatureName: cleanName,
     })
     .returning();
