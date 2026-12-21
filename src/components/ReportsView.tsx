@@ -6,6 +6,7 @@ import { formatINR } from '../shared/gst.ts';
 import type { Gstr3bResult } from '../shared/gstr3b.ts';
 import type { WorkspaceData } from '../types/app.ts';
 import { Gstr1GstnSyncCard } from './Gstr1GstnSyncCard.tsx';
+import { Gstr1TablesAndExport } from './Gstr1TablesAndExport.tsx';
 import { Gstr3bReportPanel } from './Gstr3bReportPanel.tsx';
 import { Button, Card, Select, SkeletonRows, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
 
@@ -205,44 +206,11 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
             </Card>
           </div>
 
-          <Card className="overflow-hidden">
-            <div className="border-b border-slate-100 px-5 py-3 font-display text-sm font-semibold dark:border-slate-800">
-              GSTR-1 Table 12 — HSN-wise Summary of Outward Supplies
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs font-mono tabular-nums">
-                <thead>
-                  <tr className={`${TABLE_HEAD_ROW} font-sans`}>
-                    <th className="px-5 py-3 font-medium whitespace-nowrap">HSN / SAC</th>
-                    <th className="px-5 py-3 font-medium text-right whitespace-nowrap">Qty</th>
-                    <th className="px-5 py-3 font-medium text-right whitespace-nowrap">Taxable Value</th>
-                    <th className="px-5 py-3 font-medium text-right whitespace-nowrap">CGST</th>
-                    <th className="px-5 py-3 font-medium text-right whitespace-nowrap">SGST/UTGST</th>
-                    <th className="px-5 py-3 font-medium text-right whitespace-nowrap">IGST</th>
-                  </tr>
-                </thead>
-                <tbody className={TABLE_BODY}>
-                  {gstReport.gstr1Json.hsn.data.map((row) => (
-                    <tr key={row.hsnSac} className={TABLE_ROW}>
-                      <td className="px-5 py-3 font-semibold whitespace-nowrap">{row.hsnSac}</td>
-                      <td className="px-5 py-3 text-right whitespace-nowrap">{row.qty}</td>
-                      <td className="px-5 py-3 text-right whitespace-nowrap">{formatINR(row.taxable)}</td>
-                      <td className="px-5 py-3 text-right whitespace-nowrap">{formatINR(row.cgst)}</td>
-                      <td className="px-5 py-3 text-right whitespace-nowrap">{formatINR(row.sgst)}</td>
-                      <td className="px-5 py-3 text-right whitespace-nowrap">{formatINR(row.igst)}</td>
-                    </tr>
-                  ))}
-                  {gstReport.gstr1Json.hsn.data.length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="px-5 py-8 text-center font-sans text-sm text-slate-500 dark:text-slate-400">
-                        No HSN outward supply records for this return period yet.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </Card>
+          <Gstr1TablesAndExport
+            workspace={workspace}
+            period={period}
+            fp={gstReport.gstr1Json.fp}
+          />
 
           <Gstr1GstnSyncCard
             orgId={workspace.organization.id}
