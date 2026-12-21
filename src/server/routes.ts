@@ -44,6 +44,7 @@ import {
   validateGSTIN,
 } from '../shared/gst.ts';
 import { getPlanPriceInr, type BillingCycle, type PlanId } from '../shared/plans.ts';
+import { computeGstr3b } from '../shared/gstr3b.ts';
 import { escapeHtml } from '../shared/scheduler-utils.ts';
 import {
   encryptSecret,
@@ -3376,14 +3377,22 @@ export function createApiRouter(): Router {
   // ---------------- GST REPORTS (GSTR-1, GSTR-3B, TALLY XML) & IMPORT/BACKUP ----------------
   router.get('/reports/gst', requireAuth, requireOrgAccess('Viewer'), async (req: AuthRequest, res: Response) => {
     const orgId = req.orgId!;
+    const rawPeriod = typeof req.query['period'] === 'string' ? req.query['period'].trim() : 'all';
+    const selectedPeriod = /^\d{4}-\d{2}$/.test(rawPeriod) ? rawPeriod : 'all';
+
     const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
     const orgInvoices = await db.select().from(invoices).where(eq(invoices.orgId, orgId));
     const orgParties = await db.select().from(parties).where(eq(parties.orgId, orgId));
     const orgNotes = await db.select().from(creditDebitNotes).where(eq(creditDebitNotes.orgId, orgId));
     const orgPurchases = await db.select().from(purchases).where(eq(purchases.orgId, orgId));
+    const orgExpenses = await db.select().from(expenses).where(eq(expenses.orgId, orgId));
 
     const partyMap = new Map(orgParties.map((p) => [p.id, p]));
-    const activeInvoices = orgInvoices.filter((i) => i.status !== 'draft' && i.status !== 'void');
+    const inPeriod = (dateStr?: string | null) =>
+      selectedPeriod === 'all' || (Boolean(dateStr) && dateStr!.slice(0, 7) === selectedPeriod);
+
+    const activeInvoices = orgInvoices.filter((i) => i.status !== 'draft' && i.status !== 'void' && inPeriod(i.issueDate));
+    const periodNotes = orgNotes.filter((n) => inPeriod(n.issueDate));
     const invIds = activeInvoices.map((i) => i.id);
     const lines = invIds.length > 0 ? await db.select().from(invoiceItems).where(inArray(invoiceItems.invoiceId, invIds)) : [];
 
@@ -3403,34 +3412,41 @@ export function createApiRouter(): Router {
       hsnMap.set(l.hsnSac, row);
     }
 
-    const outwardTax = activeInvoices.reduce((s, i) => s + i.totalTax, 0);
-    const creditNoteTax = orgNotes.filter((n) => n.kind === 'credit_note').reduce((s, n) => s + n.totalTax, 0);
-    const itcAvailable = orgPurchases.filter((p) => p.kind === 'purchase_bill' && p.itcEligible).reduce((s, p) => s + p.totalTax, 0);
+    const gstr3bReport = computeGstr3b({
+      org: {
+        gstin: org?.gstin,
+        legalName: org?.legalName,
+        name: org?.name || 'Business',
+        stateCode: org?.stateCode,
+      },
+      invoices: orgInvoices,
+      notes: orgNotes,
+      purchases: orgPurchases,
+      expenses: orgExpenses,
+      parties: orgParties,
+      period: selectedPeriod,
+    });
 
     const gstr1Json = {
       gstin: org?.gstin,
-      fp: new Date().toISOString().slice(0, 7).replace('-', ''),
+      fp: gstr3bReport.fp,
       b2b: b2b.map((i) => ({
         ctin: partyMap.get(i.partyId)?.gstin,
         inv: [{ inum: i.invoiceNumber, idt: i.issueDate, val: i.grandTotal, pos: i.placeOfSupplyCode, rchrg: i.isRcm ? 'Y' : 'N', txval: i.taxableSubtotal, igst: i.igstTotal, cgst: i.cgstTotal, sgst: i.sgstTotal }],
       })),
       b2cs: b2c.map((i) => ({ pos: i.placeOfSupplyCode, txval: i.taxableSubtotal, cgst: i.cgstTotal, sgst: i.sgstTotal, igst: i.igstTotal })),
-      cdnr: orgNotes.map((n) => ({ ctin: partyMap.get(n.partyId)?.gstin, nt_num: n.noteNumber, ntty: n.kind === 'credit_note' ? 'C' : 'D', val: n.grandTotal, txval: n.subtotal, tax: n.totalTax })),
+      cdnr: periodNotes.map((n) => ({ ctin: partyMap.get(n.partyId)?.gstin, nt_num: n.noteNumber, ntty: n.kind === 'credit_note' ? 'C' : 'D', val: n.grandTotal, txval: n.subtotal, tax: n.totalTax })),
       exp: exports.map((i) => ({ inum: i.invoiceNumber, idt: i.issueDate, val: i.grandTotal, sbpcode: i.supplyType })),
       hsn: { data: Array.from(hsnMap.values()) },
     };
 
-    const gstr3b = {
-      outwardTaxableSupplies: activeInvoices.reduce((s, i) => s + i.taxableSubtotal, 0),
-      outwardCgst: activeInvoices.reduce((s, i) => s + i.cgstTotal, 0),
-      outwardSgst: activeInvoices.reduce((s, i) => s + i.sgstTotal + i.utgstTotal, 0),
-      outwardIgst: activeInvoices.reduce((s, i) => s + i.igstTotal, 0),
-      creditNoteTaxAdjustment: creditNoteTax,
-      eligibleItc: itcAvailable,
-      netGstPayable: Math.max(0, Math.round((outwardTax - creditNoteTax - itcAvailable) * 100) / 100),
-    };
-
-    res.json({ gstr1Json, gstr3b });
+    res.json({
+      selectedPeriod: gstr3bReport.selectedPeriod,
+      availablePeriods: gstr3bReport.availablePeriods,
+      gstr1Json,
+      gstr3b: gstr3bReport.summary,
+      gstr3bReport,
+    });
   });
 
   router.post('/import/items', requireAuth, requireOrgAccess('Staff'), async (req: AuthRequest, res: Response) => {

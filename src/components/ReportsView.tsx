@@ -3,12 +3,18 @@ import React, { useEffect, useState } from 'react';
 import { authFetch } from '../lib/firebase.ts';
 import { downloadBlob, exportToCsv, exportToExcelXml, exportToTallyXml } from '../lib/export-utils.ts';
 import { formatINR } from '../shared/gst.ts';
+import type { Gstr3bResult } from '../shared/gstr3b.ts';
 import type { WorkspaceData } from '../types/app.ts';
-import { Button, Card, SkeletonRows, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
+import { Gstr3bReportPanel } from './Gstr3bReportPanel.tsx';
+import { Button, Card, Select, SkeletonRows, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
 
 export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace }) => {
   const [tab, setTab] = useState<'gstr1' | 'gstr3b' | 'gstr2b' | 'sales' | 'aging'>('gstr1');
+  const [period, setPeriod] = useState<string>('all');
+  const [loadingGst, setLoadingGst] = useState<boolean>(true);
   const [gstReport, setGstReport] = useState<{
+    selectedPeriod: string;
+    availablePeriods: string[];
     gstr1Json: {
       gstin: string;
       fp: string;
@@ -17,23 +23,27 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
       cdnr: Array<{ ctin?: string; nt_num: string; ntty: string; val: number; txval: number; tax: number }>;
       hsn: { data: Array<{ hsnSac: string; qty: number; taxable: number; cgst: number; sgst: number; igst: number; cess: number }> };
     };
-    gstr3b: {
-      outwardTaxableSupplies: number;
-      outwardCgst: number;
-      outwardSgst: number;
-      outwardIgst: number;
-      creditNoteTaxAdjustment: number;
-      eligibleItc: number;
-      netGstPayable: number;
-    };
+    gstr3b: Gstr3bResult['summary'];
+    gstr3bReport: Gstr3bResult;
   } | null>(null);
 
   useEffect(() => {
-    authFetch('/api/reports/gst', { orgId: workspace.organization.id })
+    let active = true;
+    setLoadingGst(true);
+    const query = period !== 'all' ? `?period=${encodeURIComponent(period)}` : '';
+    authFetch(`/api/reports/gst${query}`, { orgId: workspace.organization.id })
       .then((r) => r.json())
-      .then(setGstReport)
-      .catch(() => {});
-  }, [workspace.organization.id, workspace.invoices.length]);
+      .then((data) => {
+        if (active) setGstReport(data);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoadingGst(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [workspace.organization.id, workspace.invoices.length, workspace.purchases.length, workspace.expenses.length, workspace.creditDebitNotes.length, period]);
 
   const activeInvoices = workspace.invoices.filter((i) => i.status !== 'draft' && i.status !== 'void');
   const partyMap = new Map(workspace.parties.map((p) => [p.id, p]));
@@ -114,13 +124,28 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {gstReport && (
+          {(tab === 'gstr1' || tab === 'gstr3b') && (
+            <Select
+              aria-label="Return filing period"
+              value={period}
+              onChange={(e) => setPeriod(e.target.value)}
+              className="h-8 w-full sm:w-44 py-1 text-xs"
+            >
+              <option value="all">All Periods (Cumulative)</option>
+              {(gstReport?.availablePeriods || []).map((p) => (
+                <option key={p} value={p}>
+                  {p} (Monthly)
+                </option>
+              ))}
+            </Select>
+          )}
+          {gstReport && tab === 'gstr1' && (
             <Button
               size="sm"
               variant="outline"
               onClick={() =>
                 downloadBlob(
-                  `GSTR1_${workspace.organization.gstin}.json`,
+                  `GSTR1_${workspace.organization.gstin || 'UNREGISTERED'}_${gstReport.gstr1Json.fp}.json`,
                   JSON.stringify(gstReport.gstr1Json, null, 2),
                   'application/json',
                 )
@@ -130,31 +155,35 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
               <span>GSTR-1 JSON</span>
             </Button>
           )}
-          <Button size="sm" variant="outline" onClick={handleExportCsv}>
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            <span>CSV</span>
-          </Button>
-          <Button size="sm" variant="outline" onClick={handleExportExcel}>
-            <FileSpreadsheet className="h-3.5 w-3.5" />
-            <span>Excel</span>
-          </Button>
-          <Button size="sm" variant="outline" onClick={handleExportTally}>
-            <span>Tally XML</span>
-          </Button>
-          <Button size="sm" variant="outline" onClick={() => window.print()}>
-            <Printer className="h-3.5 w-3.5" />
-            <span>PDF</span>
-          </Button>
+          {tab !== 'gstr3b' && (
+            <>
+              <Button size="sm" variant="outline" onClick={handleExportCsv}>
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span>CSV</span>
+              </Button>
+              <Button size="sm" variant="outline" onClick={handleExportExcel}>
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                <span>Excel</span>
+              </Button>
+              <Button size="sm" variant="outline" onClick={handleExportTally}>
+                <span>Tally XML</span>
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => window.print()}>
+                <Printer className="h-3.5 w-3.5" />
+                <span>PDF</span>
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
-      {(tab === 'gstr1' || tab === 'gstr3b') && !gstReport && (
+      {(tab === 'gstr1' || tab === 'gstr3b') && (!gstReport || loadingGst) && (
         <Card className="overflow-hidden">
           <SkeletonRows rows={5} />
         </Card>
       )}
 
-      {tab === 'gstr1' && gstReport && (
+      {tab === 'gstr1' && gstReport && !loadingGst && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
             <Card className="p-4">
@@ -216,40 +245,8 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
         </div>
       )}
 
-      {tab === 'gstr3b' && gstReport && (
-        <Card className="p-6 space-y-4">
-          <h2 className="font-display text-base font-semibold">GSTR-3B Monthly Return Summary</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 font-mono tabular-nums">
-            <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-              <div className="font-sans text-xs text-slate-500 dark:text-slate-400">3.1(a) Outward Taxable Supplies</div>
-              <div className="mt-1 text-lg font-bold">{formatINR(gstReport.gstr3b.outwardTaxableSupplies)}</div>
-            </div>
-            <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-              <div className="font-sans text-xs text-slate-500 dark:text-slate-400">Output CGST + SGST</div>
-              <div className="mt-1 text-lg font-bold">
-                {formatINR(gstReport.gstr3b.outwardCgst + gstReport.gstr3b.outwardSgst)}
-              </div>
-            </div>
-            <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-              <div className="font-sans text-xs text-slate-500 dark:text-slate-400">Output IGST</div>
-              <div className="mt-1 text-lg font-bold">{formatINR(gstReport.gstr3b.outwardIgst)}</div>
-            </div>
-            <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-              <div className="font-sans text-xs text-slate-500 dark:text-slate-400">4. Eligible ITC (Purchases)</div>
-              <div className="mt-1 text-lg font-bold text-emerald-600 dark:text-emerald-400">{formatINR(gstReport.gstr3b.eligibleItc)}</div>
-            </div>
-            <div className="rounded-xl border border-slate-200 p-4 dark:border-slate-800">
-              <div className="font-sans text-xs text-slate-500 dark:text-slate-400">Credit Note Tax Adjustment</div>
-              <div className="mt-1 text-lg font-bold text-amber-600 dark:text-amber-400">{formatINR(gstReport.gstr3b.creditNoteTaxAdjustment)}</div>
-            </div>
-            <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 dark:border-indigo-900 dark:bg-indigo-950/30">
-              <div className="font-sans text-xs font-medium text-indigo-700 dark:text-indigo-300">Net GST Cash Payable</div>
-              <div className="mt-1 text-lg font-bold text-indigo-700 dark:text-indigo-300">
-                {formatINR(gstReport.gstr3b.netGstPayable)}
-              </div>
-            </div>
-          </div>
-        </Card>
+      {tab === 'gstr3b' && gstReport && !loadingGst && (
+        <Gstr3bReportPanel report={gstReport.gstr3bReport} />
       )}
 
       {tab === 'gstr2b' && (

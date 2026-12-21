@@ -1,11 +1,13 @@
-import { Copy, Link2, Plus, QrCode, RotateCcw } from 'lucide-react';
+import { Copy, Link2, Palette, Plus, QrCode, RotateCcw } from 'lucide-react';
 import React, { useState } from 'react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
+import { useUpiQrStyle } from '../lib/upi-qr-style.ts';
 import { buildUpiUri, formatINR } from '../shared/gst.ts';
 import type { WorkspaceData } from '../types/app.ts';
 import { PaymentSdkCheckoutModal, type PaymentSdkSession } from './PaymentSdkCheckoutModal.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
+import { UpiQrCustomizerModal } from './UpiQrCustomizerModal.tsx';
 import {
   Button,
   Card,
@@ -25,6 +27,8 @@ export const PaymentsView: React.FC<{
 }> = ({ workspace, onRefresh }) => {
   const [modalOpen, setModalOpen] = useState(false);
   const [linkModalOpen, setLinkModalOpen] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const qrStyle = useUpiQrStyle(workspace.organization.id);
   const [upiPreviewInvId, setUpiPreviewInvId] = useState<number>(
     workspace.invoices.find((i) => i.balanceDue > 0)?.id ?? workspace.invoices[0]?.id ?? 0,
   );
@@ -152,6 +156,7 @@ export const PaymentsView: React.FC<{
     payeeName: workspace.organization.upiPayeeName || workspace.organization.name,
     amount: upiAmount,
     invoiceNumber: upiInv?.invoiceNumber || 'ADVANCE',
+    includeAmount: qrStyle.showAmount,
   });
 
   return (
@@ -245,9 +250,15 @@ export const PaymentsView: React.FC<{
         {/* Pre-filled UPI QR Collector + Payment Links */}
         <div className="lg:col-span-4 space-y-4">
           <Card className="p-5">
-            <div className="flex items-center gap-2 font-display text-sm font-semibold mb-3">
-              <QrCode className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-              <span>Instant UPI QR Collector</span>
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2 font-display text-sm font-semibold">
+                <QrCode className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                <span>Instant UPI QR Collector</span>
+              </div>
+              <Button size="sm" variant="ghost" onClick={() => setQrModalOpen(true)} className="h-7 px-2 text-xs">
+                <Palette className="h-3.5 w-3.5" />
+                <span>Customize</span>
+              </Button>
             </div>
             <Select
               value={upiPreviewInvId}
@@ -261,7 +272,15 @@ export const PaymentsView: React.FC<{
               ))}
             </Select>
             <div className="flex flex-col items-center text-center">
-              <QrCodeCanvas value={upiUri} size={160} alt="Pre-filled UPI QR" />
+              <QrCodeCanvas
+                value={upiUri}
+                size={160}
+                darkColor={qrStyle.fgColor}
+                lightColor={qrStyle.bgColor}
+                margin={qrStyle.margin}
+                errorCorrectionLevel={qrStyle.errorCorrection}
+                alt="Pre-filled UPI QR"
+              />
               <div className="mt-3 font-mono tabular-nums text-xs font-semibold text-slate-900 dark:text-white">
                 {formatINR(upiAmount)}
               </div>
@@ -464,6 +483,15 @@ export const PaymentsView: React.FC<{
         orgId={workspace.organization.id}
         invoiceId={sdkInvoiceId}
         onSuccess={onRefresh}
+      />
+
+      <UpiQrCustomizerModal
+        open={qrModalOpen}
+        onOpenChange={setQrModalOpen}
+        org={workspace.organization}
+        previewInvoiceNumber={upiInv?.invoiceNumber || 'ADVANCE'}
+        previewAmount={upiAmount}
+        onSaved={onRefresh}
       />
     </div>
   );

@@ -5,6 +5,7 @@ import {
   Lock,
   Plus,
   Printer,
+  QrCode,
   Share2,
   Trash2,
   Truck,
@@ -17,6 +18,7 @@ import { calculateInvoiceTotals, formatINR, GST_SLABS, INDIAN_STATES, type Suppl
 import type { InvoiceRecord, NavView, WorkspaceData } from '../types/app.ts';
 import { INVOICE_TEMPLATES, InvoicePreviewSheet } from './InvoicePreviewTemplates.tsx';
 import { ShareModal } from './ShareModal.tsx';
+import { UpiQrCustomizerModal } from './UpiQrCustomizerModal.tsx';
 import { Button, Card, CHECKBOX_CLASS, Input, Modal, Select, Textarea } from './ui/primitives.tsx';
 
 export const InvoiceEditorView: React.FC<{
@@ -96,6 +98,7 @@ export const InvoiceEditorView: React.FC<{
 
   const [saving, setSaving] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
   const [ewbModalOpen, setEwbModalOpen] = useState(false);
   const [ewbForm, setEwbForm] = useState({
     transporterName: 'SafeExpress Logistics',
@@ -679,15 +682,26 @@ export const InvoiceEditorView: React.FC<{
             <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
               Live Print-Ready Preview
             </span>
-            <Select
-              value={templateId}
-              onChange={(e) => setTemplateId(e.target.value)}
-              className="w-full sm:w-56 h-8 text-xs"
-            >
-              {INVOICE_TEMPLATES.map((t) => (
-                <option key={t.id} value={t.id}>{t.name}</option>
-              ))}
-            </Select>
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setQrModalOpen(true)}
+                className="h-8 text-xs"
+              >
+                <QrCode className="h-3.5 w-3.5" />
+                <span>UPI QR</span>
+              </Button>
+              <Select
+                value={templateId}
+                onChange={(e) => setTemplateId(e.target.value)}
+                className="flex-1 sm:w-52 h-8 text-xs"
+              >
+                {INVOICE_TEMPLATES.map((t) => (
+                  <option key={t.id} value={t.id}>{t.name}</option>
+                ))}
+              </Select>
+            </div>
           </div>
 
           <InvoicePreviewSheet
@@ -777,6 +791,16 @@ export const InvoiceEditorView: React.FC<{
           </div>
         </form>
       </Modal>
+
+      <UpiQrCustomizerModal
+        open={qrModalOpen}
+        onOpenChange={setQrModalOpen}
+        org={workspace.organization}
+        previewInvoiceNumber={existing?.invoiceNumber || 'PREVIEW'}
+        previewAmount={existing?.balanceDue && existing.balanceDue > 0 ? existing.balanceDue : calc.grandTotal}
+        currency={currency}
+        onSaved={onRefresh}
+      />
     </div>
   );
 };

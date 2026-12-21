@@ -1,29 +1,51 @@
 import QRCode from 'qrcode';
 import React, { useEffect, useState } from 'react';
+import { isValidHexColor } from '../lib/upi-qr-style.ts';
 
 export const QrCodeCanvas: React.FC<{
   value: string;
   size?: number;
+  darkColor?: string;
+  lightColor?: string;
+  margin?: number;
+  errorCorrectionLevel?: 'L' | 'M' | 'Q' | 'H';
   className?: string;
   alt?: string;
-}> = ({ value, size = 140, className = '', alt = 'QR Code' }) => {
+  onDataUrl?: (dataUrl: string) => void;
+}> = ({
+  value,
+  size = 140,
+  darkColor = '#0f172a',
+  lightColor = '#ffffff',
+  margin = 1,
+  errorCorrectionLevel = 'M',
+  className = '',
+  alt = 'QR Code',
+  onDataUrl,
+}) => {
   const [dataUrl, setDataUrl] = useState<string>('');
+  const safeDark = isValidHexColor(darkColor) ? darkColor : '#0f172a';
+  const safeLight = isValidHexColor(lightColor) ? lightColor : '#ffffff';
 
   useEffect(() => {
     let active = true;
     QRCode.toDataURL(value || 'upi://pay', {
-      width: size,
-      margin: 1,
-      color: { dark: '#0f172a', light: '#ffffff' },
+      width: Math.max(size, 200),
+      margin: Math.max(0, Math.min(4, margin)),
+      errorCorrectionLevel,
+      color: { dark: safeDark, light: safeLight },
     })
       .then((url) => {
-        if (active) setDataUrl(url);
+        if (active) {
+          setDataUrl(url);
+          onDataUrl?.(url);
+        }
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [value, size]);
+  }, [value, size, safeDark, safeLight, margin, errorCorrectionLevel, onDataUrl]);
 
   if (!dataUrl) {
     return (
@@ -40,7 +62,8 @@ export const QrCodeCanvas: React.FC<{
       alt={alt}
       width={size}
       height={size}
-      className={`rounded-lg border border-slate-200 bg-white p-1 ${className}`}
+      style={{ backgroundColor: safeLight }}
+      className={`rounded-lg border border-slate-200 p-1 ${className}`}
     />
   );
 };

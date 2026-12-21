@@ -6,6 +6,7 @@ import {
   getStateByCode,
   type SupplyType,
 } from '../shared/gst.ts';
+import { useUpiQrStyle } from '../lib/upi-qr-style.ts';
 import type { Organization, Party } from '../types/app.ts';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 
@@ -84,6 +85,7 @@ export const InvoicePreviewSheet: React.FC<{
     items: doc.items,
   });
 
+  const qrStyle = useUpiQrStyle(org.id);
   const posState = getStateByCode(doc.placeOfSupplyCode);
   const payableAmount = doc.balanceDue !== undefined && doc.balanceDue > 0 ? doc.balanceDue : calc.grandTotal;
   const upiUri = buildUpiUri({
@@ -91,6 +93,7 @@ export const InvoicePreviewSheet: React.FC<{
     payeeName: org.upiPayeeName || org.name,
     amount: payableAmount,
     invoiceNumber: doc.invoiceNumber || 'INV',
+    includeAmount: qrStyle.showAmount,
   });
 
   const isClassic = doc.templateId === 'classic-gst' || doc.templateId === 'corporate-bordered';
@@ -180,8 +183,18 @@ export const InvoicePreviewSheet: React.FC<{
         </div>
 
         <div className="flex flex-col items-center pt-1 text-center space-y-1">
-          <QrCodeCanvas value={upiUri} size={76} alt="UPI Payment QR" />
-          <div className="text-[9px] text-slate-600">Scan to Pay UPI ({org.upiVpa})</div>
+          <QrCodeCanvas
+            value={upiUri}
+            size={76}
+            darkColor={qrStyle.fgColor}
+            lightColor={qrStyle.bgColor}
+            margin={qrStyle.margin}
+            errorCorrectionLevel={qrStyle.errorCorrection}
+            alt="UPI Payment QR"
+          />
+          {qrStyle.showVpa && (
+            <div className="text-[9px] text-slate-600">{qrStyle.caption} ({org.upiVpa})</div>
+          )}
           <div className="text-[9px] text-slate-500 pt-1">Thank you for your business!</div>
         </div>
       </div>
@@ -387,12 +400,29 @@ export const InvoicePreviewSheet: React.FC<{
           </div>
 
           <div className="flex items-center gap-3">
-            <QrCodeCanvas value={upiUri} size={86} alt="UPI Payment QR" />
+            <QrCodeCanvas
+              value={upiUri}
+              size={86}
+              darkColor={qrStyle.fgColor}
+              lightColor={qrStyle.bgColor}
+              margin={qrStyle.margin}
+              errorCorrectionLevel={qrStyle.errorCorrection}
+              alt="UPI Payment QR"
+            />
             <div className="text-[11px] text-slate-600 space-y-0.5">
-              <div className="font-semibold text-slate-900">Scan &amp; Pay via UPI</div>
-              <div className="font-mono text-[10px]">UPI ID: {org.upiVpa}</div>
-              <div>Bank: {org.bankDetails?.bankName} · A/C: <span className="font-mono">{org.bankDetails?.accountNo}</span></div>
-              <div>IFSC: <span className="font-mono">{org.bankDetails?.ifsc}</span></div>
+              <div className="font-semibold text-slate-900">{qrStyle.caption}</div>
+              {qrStyle.showVpa && <div className="font-mono text-[10px]">UPI ID: {org.upiVpa}</div>}
+              {qrStyle.showAmount && payableAmount > 0 && (
+                <div className="font-mono text-[10px] text-slate-700">
+                  Amount: {formatINR(payableAmount, doc.currency)}
+                </div>
+              )}
+              {qrStyle.showBankDetails && (
+                <>
+                  <div>Bank: {org.bankDetails?.bankName || '—'} · A/C: <span className="font-mono">{org.bankDetails?.accountNo || '—'}</span></div>
+                  <div>IFSC: <span className="font-mono">{org.bankDetails?.ifsc || '—'}</span></div>
+                </>
+              )}
             </div>
           </div>
         </div>

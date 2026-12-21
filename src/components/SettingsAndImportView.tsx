@@ -1,10 +1,11 @@
-import { Building2, Download, Plus, ShieldCheck, Upload } from 'lucide-react';
+import { Building2, Download, Plus, QrCode, ShieldCheck, Upload } from 'lucide-react';
 import React, { useState } from 'react';
 import { toast } from 'sonner';
 import { downloadBlob, exportToCsv } from '../lib/export-utils.ts';
 import { authFetch } from '../lib/firebase.ts';
 import { validateGSTIN } from '../shared/gst.ts';
 import type { OrgRole, WorkspaceData } from '../types/app.ts';
+import { UpiQrCustomizerModal } from './UpiQrCustomizerModal.tsx';
 import {
   Button,
   Card,
@@ -141,6 +142,7 @@ export const SettingsView: React.FC<{
   const [newOrgOpen, setNewOrgOpen] = useState(false);
   const [newBranchOpen, setNewBranchOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
 
   const [orgForm, setOrgForm] = useState({
     name: workspace.organization.name,
@@ -321,7 +323,11 @@ export const SettingsView: React.FC<{
               </label>
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setQrModalOpen(true)}>
+                <QrCode className="h-4 w-4" />
+                <span>Customize UPI QR &amp; Preview</span>
+              </Button>
               <Button type="submit">Save Organization Settings</Button>
             </div>
           </form>
@@ -512,6 +518,13 @@ export const SettingsView: React.FC<{
           </div>
         </form>
       </Modal>
+
+      <UpiQrCustomizerModal
+        open={qrModalOpen}
+        onOpenChange={setQrModalOpen}
+        org={workspace.organization}
+        onSaved={onRefresh}
+      />
     </div>
   );
 };

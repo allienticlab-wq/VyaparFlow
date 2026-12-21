@@ -596,13 +596,17 @@ export function buildUpiUri(params: {
   payeeName: string;
   amount: number;
   invoiceNumber: string;
+  includeAmount?: boolean;
+  note?: string;
 }): string {
   const search = new URLSearchParams({
-    pa: params.vpa,
-    pn: params.payeeName,
-    am: round2(params.amount).toFixed(2),
+    pa: (params.vpa || '').trim(),
+    pn: (params.payeeName || '').trim(),
     cu: 'INR',
-    tn: `Payment for ${params.invoiceNumber}`,
+    tn: (params.note || `Payment for ${params.invoiceNumber}`).trim(),
   });
+  if (params.includeAmount !== false && params.amount > 0) {
+    search.set('am', round2(params.amount).toFixed(2));
+  }
   return `upi://pay?${search.toString()}`;
 }
