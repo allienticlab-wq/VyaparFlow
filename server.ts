@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { pool } from './src/db/index.ts';
 import { startEmailScheduler, stopEmailScheduler } from './src/server/mailer.ts';
+import { startRenewalScheduler, stopRenewalScheduler } from './src/server/saas-mailer.ts';
 import { createApiRouter } from './src/server/routes.ts';
 
 dotenv.config();
@@ -192,6 +193,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('vite-error-ove
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`VyaparFlow GST server running (${isProd ? 'production' : 'dev'}) on http://0.0.0.0:${port}`);
     startEmailScheduler();
+    startRenewalScheduler();
   });
 
   let shuttingDown = false;
@@ -200,6 +202,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('vite-error-ove
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down gracefully...`);
     stopEmailScheduler();
+    stopRenewalScheduler();
     server.close(async () => {
       try {
         await pool.end();

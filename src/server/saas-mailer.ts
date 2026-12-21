@@ -282,3 +282,79 @@ export async function runExpiringSubscriptionCheck(params?: { withinDays?: numbe
 
   return { checked: allSubs.length, invoicesSent: results.length, results };
 }
+
+export async function sendPasswordResetEmail(params: {
+  name: string;
+  email: string;
+  resetUrl: string;
+}) {
+  const safeName = escapeHtml(params.name || 'User');
+  const safeUrl = escapeHtml(params.resetUrl);
+  const bodyHtml = `
+    <h2 style="margin: 0 0 10px; color: #0f172a; font-size: 20px;">Reset Your Password</h2>
+    <p style="margin: 0 0 14px; color: #334155;">
+      Hi ${safeName}, we received a request to reset the password for your VyaparFlow GST account. Click the button below to choose a new password. This link expires in <strong>30 minutes</strong>.
+    </p>
+    <p style="margin: 18px 0;">
+      <a href="${safeUrl}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; padding: 11px 22px; border-radius: 8px; font-weight: 600; font-size: 14px;">
+        Reset Password
+      </a>
+    </p>
+    <p style="margin: 14px 0 0; font-size: 12px; color: #64748b;">
+      If you did not request a password reset, you can safely ignore this email — your account stays secure.
+    </p>
+  `;
+  return sendPlatformEmail({
+    recipientEmail: params.email,
+    subject: 'Reset your VyaparFlow GST password',
+    bodyHtml,
+    templateEvent: 'saas_password_reset',
+    senderName: 'VyaparFlow GST · Allientic Lab Technologies',
+  });
+}
+
+let renewalBootTimer: ReturnType<typeof setTimeout> | null = null;
+let renewalIntervalTimer: ReturnType<typeof setInterval> | null = null;
+let renewalRunning = false;
+
+async function executeScheduledRenewalCheck() {
+  if (renewalRunning) return;
+  renewalRunning = true;
+  try {
+    const report = await runExpiringSubscriptionCheck({ withinDays: 5 });
+    if (report.invoicesSent > 0) {
+      console.log(`Daily renewal check: emailed ${report.invoicesSent} renewal invoice(s) out of ${report.checked} subscription(s).`);
+    }
+  } catch (err) {
+    console.error('Daily renewal check error:', err);
+  } finally {
+    renewalRunning = false;
+  }
+}
+
+export function startRenewalScheduler() {
+  if (renewalBootTimer || renewalIntervalTimer) return;
+  // Run once shortly after startup so server boot stays fast
+  renewalBootTimer = setTimeout(() => {
+    void executeScheduledRenewalCheck();
+  }, 45_000);
+  renewalBootTimer.unref?.();
+
+  // Repeat every 24 hours automatically
+  renewalIntervalTimer = setInterval(() => {
+    void executeScheduledRenewalCheck();
+  }, 24 * 60 * 60_000);
+  renewalIntervalTimer.unref?.();
+}
+
+export function stopRenewalScheduler() {
+  if (renewalBootTimer) {
+    clearTimeout(renewalBootTimer);
+    renewalBootTimer = null;
+  }
+  if (renewalIntervalTimer) {
+    clearInterval(renewalIntervalTimer);
+    renewalIntervalTimer = null;
+  }
+}
+

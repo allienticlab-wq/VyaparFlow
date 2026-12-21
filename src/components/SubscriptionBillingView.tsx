@@ -115,7 +115,7 @@ export const SubscriptionBillingView: React.FC<{
       toast.success(
         targetPlan === 'free'
           ? 'Switched to Free Forever plan (₹0/month)'
-          : `${getPlanById(targetPlan).name} plan activated via ${provider === 'zoho_payments' ? 'Zoho Payments' : 'PayU India'}`,
+          : `${getPlanById(targetPlan).name} plan activated successfully`,
       );
       onRefresh();
     } catch (err) {
@@ -209,13 +209,7 @@ export const SubscriptionBillingView: React.FC<{
               {isCurrentFree
                 ? 'Active forever at ₹0/month · Upgrade anytime when your invoice volume grows.'
                 : sub?.status === 'active'
-                  ? `Active subscription · Renews on ${new Date(sub.currentPeriodEnd).toLocaleDateString('en-IN')} via ${
-                      sub.paymentProvider === 'zoho_payments'
-                        ? 'Zoho Payments'
-                        : sub.paymentProvider === 'payu'
-                          ? 'PayU India'
-                          : sub.paymentProvider || 'Direct Settlement'
-                    }`
+                  ? `Active subscription · Renews on ${new Date(sub.currentPeriodEnd).toLocaleDateString('en-IN')}`
                   : sub?.status === 'past_due'
                     ? 'Payment due — settle your pending renewal invoice to keep uninterrupted access.'
                     : `14-Day Trial · ${daysLeft} days remaining (${new Date(
@@ -271,7 +265,7 @@ export const SubscriptionBillingView: React.FC<{
               Affordable Plans for Every Indian Business
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Start on ₹0 Free Forever, or upgrade instantly via PayU India / Zoho Payments with an 18% GST Tax Receipt.
+              Start on ₹0 Free Forever, or upgrade anytime with instant online payment and an 18% GST Tax Receipt from Allientic Lab Technologies.
             </p>
           </div>
           <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-slate-900">
@@ -478,7 +472,7 @@ export const SubscriptionBillingView: React.FC<{
         description={
           modalPlanId === 'free'
             ? 'Your workspace will move to ₹0/month with no recurring billing.'
-            : 'Complete subscription checkout via PayU India or Zoho Payments.'
+            : 'Complete your secure subscription payment under Allientic Lab Technologies.'
         }
         maxWidth="max-w-md"
       >
@@ -522,7 +516,7 @@ export const SubscriptionBillingView: React.FC<{
                 >
                   <CreditCard className="h-4 w-4" />
                   <span>
-                    {payingProvider === 'payu' ? 'Processing PayU...' : `Pay ${formatINR(checkoutTotal)} via PayU India`}
+                    {payingProvider === 'payu' ? 'Processing Payment...' : `Pay ${formatINR(checkoutTotal)} Online (UPI, Cards & NetBanking)`}
                   </span>
                 </Button>
                 <Button
@@ -535,8 +529,8 @@ export const SubscriptionBillingView: React.FC<{
                   <ShieldCheck className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                   <span>
                     {payingProvider === 'zoho_payments'
-                      ? 'Processing Zoho Payments...'
-                      : `Pay ${formatINR(checkoutTotal)} via Zoho Payments`}
+                      ? 'Processing Payment...'
+                      : `Pay ${formatINR(checkoutTotal)} via Alternate Business Checkout`}
                   </span>
                 </Button>
               </div>

@@ -33,7 +33,7 @@ import {
 } from './components/SalesModulesView.tsx';
 import { ImportExportView, SettingsView } from './components/SettingsAndImportView.tsx';
 import { SubscriptionBillingView } from './components/SubscriptionBillingView.tsx';
-import { SkeletonRows } from './components/ui/primitives.tsx';
+import { Button, Modal, SkeletonRows } from './components/ui/primitives.tsx';
 import { authFetch, fetchSetupStatus, logOut, subscribeAuthState, type SessionUser } from './lib/firebase.ts';
 import type { InvoiceRecord, NavView, Organization, OrgRole, WorkspaceData } from './types/app.ts';
 
@@ -117,7 +117,9 @@ const AuthenticatedApp: React.FC<{
   const [authReady, setAuthReady] = useState(false);
   const [setupRequired, setSetupRequired] = useState<boolean>(false);
   const [setupChecked, setSetupChecked] = useState<boolean>(false);
-  const [authPage, setAuthPage] = useState<'landing' | 'signin' | 'signup'>('landing');
+  const initialResetToken = new URLSearchParams(window.location.search).get('resetToken') || '';
+  const [resetToken, setResetToken] = useState<string>(initialResetToken);
+  const [authPage, setAuthPage] = useState<'landing' | 'signin' | 'signup'>(initialResetToken ? 'signin' : 'landing');
   const [signupPrefillEmail, setSignupPrefillEmail] = useState('');
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [activeOrgId, setActiveOrgId] = useState<number>(0);
@@ -128,6 +130,18 @@ const AuthenticatedApp: React.FC<{
   const [cloneSource, setCloneSource] = useState<InvoiceRecord | undefined>(undefined);
   const [simulatedRole, setSimulatedRole] = useState<OrgRole>('Admin');
   const [pendingPosCount, setPendingPosCount] = useState(0);
+  const [planLimitModal, setPlanLimitModal] = useState<{ message: string } | null>(null);
+
+  useEffect(() => {
+    const onPlanLimit = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ message?: string }>).detail;
+      setPlanLimitModal({
+        message: detail?.message || 'You have reached your current plan limit. Upgrade your plan to continue.',
+      });
+    };
+    window.addEventListener('vf:plan-limit', onPlanLimit);
+    return () => window.removeEventListener('vf:plan-limit', onPlanLimit);
+  }, []);
 
   useEffect(() => {
     const unsub = subscribeAuthState((u) => {
@@ -249,6 +263,13 @@ const AuthenticatedApp: React.FC<{
         <>
           <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
           <UserSignInPage
+            resetToken={resetToken}
+            onClearResetToken={() => {
+              setResetToken('');
+              if (window.location.search.includes('resetToken')) {
+                window.history.replaceState({}, '', window.location.pathname);
+              }
+            }}
             onBack={() => setAuthPage('landing')}
             onGoToSignup={() => setAuthPage('signup')}
             onOpenClientPortal={onOpenClientPortal}
@@ -412,7 +433,7 @@ const AuthenticatedApp: React.FC<{
             )}
             {activeView === 'admin' && !isPlatformAdmin && (
               <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
-                PayU, Zoho Payments, and Admin Portal settings are restricted to the Platform Admin account. To collect payments from your customers, go to <strong>Org Settings</strong> to add your Bank Details &amp; UPI QR.
+                Platform settings are restricted to the platform administrator account. To collect payments from your customers, go to <strong>Org Settings</strong> to add your Bank Details &amp; UPI QR.
               </div>
             )}
             {activeView === 'settings' && (
@@ -427,6 +448,31 @@ const AuthenticatedApp: React.FC<{
           </>
         )}
       </AppShell>
+
+      <Modal
+        open={Boolean(planLimitModal)}
+        onOpenChange={(o) => !o && setPlanLimitModal(null)}
+        title="Plan Limit Reached"
+        description="Upgrade your plan to unlock higher monthly limits and keep your business moving."
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-600 dark:text-slate-300">
+            {planLimitModal?.message}
+          </p>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setPlanLimitModal(null)}>Close</Button>
+            <Button
+              onClick={() => {
+                setPlanLimitModal(null);
+                setActiveView('billing');
+              }}
+            >
+              View Plans &amp; Upgrade
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </>
   );
 };

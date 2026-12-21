@@ -132,6 +132,59 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
   }
 }
 
+export interface PasswordResetTokenPayload {
+  kind: 'password_reset';
+  userId: number;
+  email: string;
+  pwFingerprint: string;
+  exp: number;
+}
+
+export function passwordHashFingerprint(passwordHash: string): string {
+  return crypto.createHash('sha256').update(passwordHash || 'empty').digest('hex').slice(0, 16);
+}
+
+export function signPasswordResetToken(
+  payload: { userId: number; email: string; passwordHash: string },
+  ttlSeconds = 60 * 30,
+): string {
+  const fullPayload: PasswordResetTokenPayload = {
+    kind: 'password_reset',
+    userId: payload.userId,
+    email: payload.email.toLowerCase(),
+    pwFingerprint: passwordHashFingerprint(payload.passwordHash),
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSigningKey()).update(encoded).digest('base64url');
+  return `vfpw1.${encoded}.${sig}`;
+}
+
+export function verifyPasswordResetToken(token: string): PasswordResetTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== 'vfpw1') return null;
+  const encoded = parts[1];
+  const sig = parts[2];
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto.createHmac('sha256', getSessionSigningKey()).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as PasswordResetTokenPayload;
+    if (parsed.kind !== 'password_reset' || !parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function encryptSecret(plaintext: string): string {
   if (!plaintext) return '';
   const key = getIntegrationEncryptionKey();

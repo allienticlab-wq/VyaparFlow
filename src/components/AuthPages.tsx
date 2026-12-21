@@ -14,12 +14,15 @@ import {
 import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
+  confirmPasswordReset,
   loginWithEmailPassword,
   registerWithEmailPassword,
+  requestPasswordReset,
   setupFirstAdmin,
   type CommercialRegisterPayload,
 } from '../lib/firebase.ts';
-import { buildUpiUri, validateGSTIN } from '../shared/gst.ts';
+import { buildUpiUri, formatINR, validateGSTIN } from '../shared/gst.ts';
+import { SUBSCRIPTION_PLANS, type BillingCycle, type PlanId } from '../shared/plans.ts';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 import { Button, Card, CHECKBOX_CLASS, Input } from './ui/primitives.tsx';
 
@@ -195,12 +198,18 @@ export const AdminSetupPage: React.FC<{
 };
 
 export const UserSignInPage: React.FC<{
+  resetToken?: string;
+  onClearResetToken?: () => void;
   onBack: () => void;
   onGoToSignup: () => void;
   onOpenClientPortal?: () => void;
-}> = ({ onBack, onGoToSignup, onOpenClientPortal }) => {
+}> = ({ resetToken = '', onClearResetToken, onBack, onGoToSignup, onOpenClientPortal }) => {
+  const [mode, setMode] = useState<'signin' | 'forgot' | 'reset'>(resetToken ? 'reset' : 'signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [forgotMessage, setForgotMessage] = useState('');
   const [busy, setBusy] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -216,81 +225,251 @@ export const UserSignInPage: React.FC<{
     }
   };
 
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setForgotMessage('');
+    try {
+      const res = await requestPasswordReset(email.trim());
+      setForgotMessage(res.message);
+      toast.success('Reset link sent if your account exists.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not send reset email');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPassword.length < 6) {
+      toast.error('Password must be at least 6 characters.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      toast.error('Passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await confirmPasswordReset(resetToken, newPassword);
+      toast.success(res.message);
+      setNewPassword('');
+      setConfirmNewPassword('');
+      onClearResetToken?.();
+      setMode('signin');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Password reset failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4 sm:p-6">
       <div className="w-full max-w-md space-y-5">
         <BrandHeader onBack={onBack} />
         <Card className="p-6 sm:p-8 space-y-5">
-          <div>
-            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Sign in to VyaparFlow
-            </h1>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-              Use your registered email ID and password to access your GST billing workspace.
-            </p>
-          </div>
-
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Email ID</label>
-              <div className="relative mt-1">
-                <Mail className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                <Input
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@yourbusiness.in"
-                  className="pl-9"
-                />
+          {mode === 'signin' && (
+            <>
+              <div>
+                <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  Sign in to VyaparFlow
+                </h1>
+                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+                  Use your registered email ID and password to access your GST billing workspace.
+                </p>
               </div>
-            </div>
 
-            <div>
-              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Password</label>
-              <div className="relative mt-1">
-                <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                <Input
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter your password"
-                  className="pl-9"
-                />
+              <form onSubmit={handleSubmit} className="space-y-4">
+                <div>
+                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Email ID</label>
+                  <div className="relative mt-1">
+                    <Mail className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                    <Input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="you@yourbusiness.in"
+                      className="pl-9"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Password</label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotMessage('');
+                        setMode('forgot');
+                      }}
+                      className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
+                  <div className="relative mt-1">
+                    <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                    <Input
+                      type="password"
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="pl-9"
+                    />
+                  </div>
+                </div>
+
+                <Button type="submit" size="lg" className="w-full" disabled={busy}>
+                  {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+                  <span>{busy ? 'Signing in...' : 'Sign In'}</span>
+                </Button>
+              </form>
+
+              <div className="border-t border-slate-100 pt-4 text-center text-xs text-slate-500 dark:border-slate-800 space-y-2">
+                <p>
+                  New business user?{' '}
+                  <button
+                    type="button"
+                    onClick={onGoToSignup}
+                    className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                  >
+                    Create your free account
+                  </button>
+                </p>
+                {onOpenClientPortal && (
+                  <p>
+                    Paying an invoice from a supplier?{' '}
+                    <button
+                      type="button"
+                      onClick={onOpenClientPortal}
+                      className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                    >
+                      Open Client Portal
+                    </button>
+                  </p>
+                )}
               </div>
-            </div>
+            </>
+          )}
 
-            <Button type="submit" size="lg" className="w-full" disabled={busy}>
-              {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-              <span>{busy ? 'Signing in...' : 'Sign In'}</span>
-            </Button>
-          </form>
+          {mode === 'forgot' && (
+            <>
+              <div>
+                <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  Forgot password
+                </h1>
+                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+                  Enter your registered email and we will send you a secure password reset link valid for 30 minutes.
+                </p>
+              </div>
 
-          <div className="border-t border-slate-100 pt-4 text-center text-xs text-slate-500 dark:border-slate-800 space-y-2">
-            <p>
-              New business user?{' '}
-              <button
-                type="button"
-                onClick={onGoToSignup}
-                className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
-              >
-                Create your account
-              </button>
-            </p>
-            {onOpenClientPortal && (
-              <p>
-                Paying an invoice from a supplier?{' '}
+              <form onSubmit={handleForgotSubmit} className="space-y-4">
+                <div>
+                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Registered Email ID</label>
+                  <div className="relative mt-1">
+                    <Mail className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                    <Input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="you@yourbusiness.in"
+                      className="pl-9"
+                    />
+                  </div>
+                </div>
+
+                {forgotMessage && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300">
+                    {forgotMessage}
+                  </div>
+                )}
+
+                <Button type="submit" size="lg" className="w-full" disabled={busy}>
+                  {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+                  <span>{busy ? 'Sending link...' : 'Send Reset Link'}</span>
+                </Button>
+              </form>
+
+              <div className="text-center text-xs">
                 <button
                   type="button"
-                  onClick={onOpenClientPortal}
+                  onClick={() => setMode('signin')}
                   className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
                 >
-                  Open Client Portal
+                  Back to Sign In
                 </button>
-              </p>
-            )}
-          </div>
+              </div>
+            </>
+          )}
+
+          {mode === 'reset' && (
+            <>
+              <div>
+                <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  Set a new password
+                </h1>
+                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+                  Choose a strong new password (at least 6 characters) for your account.
+                </p>
+              </div>
+
+              <form onSubmit={handleResetSubmit} className="space-y-4">
+                <div>
+                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">New Password</label>
+                  <div className="relative mt-1">
+                    <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                    <Input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="New password"
+                      className="pl-9"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Confirm New Password</label>
+                  <div className="relative mt-1">
+                    <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                    <Input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      placeholder="Confirm new password"
+                      className="pl-9"
+                    />
+                  </div>
+                </div>
+                <Button type="submit" size="lg" className="w-full" disabled={busy}>
+                  {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+                  <span>{busy ? 'Updating...' : 'Update Password'}</span>
+                </Button>
+              </form>
+
+              <div className="text-center text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearResetToken?.();
+                    setMode('signin');
+                  }}
+                  className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                >
+                  Back to Sign In
+                </button>
+              </div>
+            </>
+          )}
         </Card>
       </div>
     </div>
@@ -319,6 +498,8 @@ export const UserSignupPage: React.FC<{
   const [accountNo, setAccountNo] = useState('');
   const [ifsc, setIfsc] = useState('');
   const [branch, setBranch] = useState('');
+  const [selectedPlan, setSelectedPlan] = useState<PlanId>('free');
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>('annual');
   const [includeDemoData, setIncludeDemoData] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -381,8 +562,8 @@ export const UserSignupPage: React.FC<{
           ifsc: ifsc.trim().toUpperCase(),
           branch: branch.trim(),
         },
-        planId: 'growth',
-        billingCycle: 'monthly',
+        planId: selectedPlan,
+        billingCycle,
         includeDemoData,
       };
       await registerWithEmailPassword(payload);
@@ -408,7 +589,9 @@ export const UserSignupPage: React.FC<{
             </h1>
             <p className="text-sm text-slate-500 dark:text-slate-400">
               {step === 1
-                ? 'Sign up with email and password. Start your 14-day free trial — no credit card required.'
+                ? selectedPlan === 'free'
+                  ? 'Start on our ₹0 Free Forever plan — no card required. Upgrade anytime.'
+                  : 'Paid plans include a 14-day free trial — no card required today.'
                 : 'Add your bank account and UPI ID so customers can pay directly on your invoices via Bank Transfer or UPI QR. You can update this anytime in Settings.'}
             </p>
           </div>
@@ -504,6 +687,68 @@ export const UserSignupPage: React.FC<{
                     {gstCheck.valid ? `Valid GSTIN · ${gstCheck.stateName} (${gstCheck.stateCode})` : gstCheck.error}
                   </p>
                 )}
+              </div>
+
+              {/* Plan Selector */}
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Choose Your Plan</label>
+                  <div className="inline-flex rounded-lg border border-slate-200 p-0.5 text-[11px] dark:border-slate-700">
+                    <button
+                      type="button"
+                      onClick={() => setBillingCycle('monthly')}
+                      className={`rounded-md px-2.5 py-0.5 font-medium cursor-pointer ${
+                        billingCycle === 'monthly'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
+                      }`}
+                    >
+                      Monthly
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBillingCycle('annual')}
+                      className={`rounded-md px-2.5 py-0.5 font-medium cursor-pointer ${
+                        billingCycle === 'annual'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
+                      }`}
+                    >
+                      Annual (2 Mo Free)
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {SUBSCRIPTION_PLANS.map((plan) => {
+                    const active = selectedPlan === plan.id;
+                    const price = billingCycle === 'annual' ? plan.annualMonthlyPriceInr : plan.monthlyPriceInr;
+                    return (
+                      <button
+                        key={plan.id}
+                        type="button"
+                        onClick={() => setSelectedPlan(plan.id)}
+                        className={`rounded-xl border p-2.5 text-left transition-colors cursor-pointer ${
+                          active
+                            ? 'border-indigo-600 bg-indigo-50 dark:border-indigo-500 dark:bg-indigo-950/50'
+                            : 'border-slate-200 hover:border-slate-300 dark:border-slate-800 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center justify-between gap-1">
+                          <span>{plan.name}</span>
+                          {plan.id === 'free' && (
+                            <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">₹0</span>
+                          )}
+                        </div>
+                        <div className="mt-1 font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                          {plan.id === 'free' ? 'Free' : `${formatINR(price).replace(/\.00$/, '')}/mo`}
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                          {plan.limits.invoicesPerMonth < 0 ? 'Unlimited inv.' : `${plan.limits.invoicesPerMonth} inv/mo`}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2">

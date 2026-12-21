@@ -149,6 +149,32 @@ export async function registerWithEmailPassword(payload: CommercialRegisterPaylo
   return memorySessionUser;
 }
 
+export async function requestPasswordReset(email: string): Promise<{ ok: boolean; message: string }> {
+  const resp = await fetch('/api/auth/forgot-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+  const data = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+  if (!resp.ok) {
+    throw new Error(data.error || 'Unable to send password reset link');
+  }
+  return { ok: true, message: data.message || 'Check your email for the password reset link.' };
+}
+
+export async function confirmPasswordReset(token: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
+  const resp = await fetch('/api/auth/reset-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token, newPassword }),
+  });
+  const data = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+  if (!resp.ok) {
+    throw new Error(data.error || 'Failed to reset password');
+  }
+  return { ok: true, message: data.message || 'Password reset successfully.' };
+}
+
 export const logOut = async () => {
   memorySessionToken = null;
   memorySessionUser = null;
@@ -169,5 +195,23 @@ export async function authFetch(input: string, init: RequestInit & { orgId?: num
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(input, { ...init, headers });
+  const resp = await fetch(input, { ...init, headers });
+  if (resp.status === 403) {
+    void resp
+      .clone()
+      .json()
+      .then((data: { code?: string; error?: string; limitInfo?: unknown }) => {
+        if (data?.code === 'PLAN_LIMIT_REACHED') {
+          window.dispatchEvent(
+            new CustomEvent('vf:plan-limit', {
+              detail: { message: data.error || 'Plan limit reached. Upgrade to continue.', limitInfo: data.limitInfo },
+            }),
+          );
+        }
+      })
+      .catch(() => {
+        // Non-JSON 403 response
+      });
+  }
+  return resp;
 }

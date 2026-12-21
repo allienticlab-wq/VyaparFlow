@@ -10,7 +10,7 @@ import {
   ShoppingCart,
   Users,
 } from 'lucide-react';
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -39,7 +39,14 @@ export const DashboardView: React.FC<{
   workspace: WorkspaceData;
   onNavigate: (view: NavView, invoiceId?: number) => void;
 }> = ({ workspace, onNavigate }) => {
-  const { invoices, payments, expenses, purchases, parties, items, organization, integrations } = workspace;
+  const { invoices, payments, expenses, purchases, parties, organization } = workspace;
+  const [checklistDismissed, setChecklistDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(`vf-setup-dismissed-${organization.id}`) === '1';
+    } catch {
+      return false;
+    }
+  });
   const activeInvoices = useMemo(
     () => invoices.filter((i) => i.status !== 'void' && i.status !== 'draft'),
     [invoices],
@@ -131,39 +138,42 @@ export const DashboardView: React.FC<{
       total,
     }));
 
-  // Onboarding Checklist for fresh commercial accounts
+  // First-time guided setup checklist for new businesses
   const setupTasks = [
     {
-      label: 'Add GSTIN & Settlement Bank Details',
-      done: Boolean(organization.gstin && organization.bankDetails?.accountNo),
-      actionLabel: 'Configure',
+      label: 'Add Business GSTIN & Address',
+      done: Boolean(organization.gstin && organization.city),
+      actionLabel: 'Open Settings',
       view: 'settings' as NavView,
     },
     {
-      label: 'Add Customers or Import Items via CSV',
-      done: parties.length > 0 && items.length > 0,
-      actionLabel: items.length === 0 ? 'Add Items' : 'Add Customers',
-      view: (items.length === 0 ? 'items' : 'parties') as NavView,
+      label: 'Add Bank Details & UPI QR ID',
+      done: Boolean(organization.bankDetails?.accountNo && organization.upiVpa && organization.upiVpa !== 'billing@okicici'),
+      actionLabel: 'Add Bank / UPI',
+      view: 'settings' as NavView,
     },
     {
-      label: 'Create Your First GST Tax Invoice',
+      label: 'Add Your First Customer',
+      done: parties.length > 0,
+      actionLabel: 'Add Customer',
+      view: 'parties' as NavView,
+    },
+    {
+      label: 'Create Your First GST Invoice',
       done: invoices.length > 0,
       actionLabel: 'Create Invoice',
       view: 'invoice-editor' as NavView,
     },
     {
-      label: 'Connect PayU, Zoho Payments or Email',
-      done: Boolean(
-        integrations?.payuMode === 'live' ||
-          integrations?.zohoMode === 'live' ||
-          integrations?.emailProvider !== 'sandbox',
-      ),
-      actionLabel: 'Open Admin',
-      view: 'admin' as NavView,
+      label: 'Preview & Export GSTR-1 Report',
+      done: invoices.length > 0,
+      actionLabel: 'View Reports',
+      view: 'reports' as NavView,
     },
   ];
   const completedTasks = setupTasks.filter((t) => t.done).length;
-  const showSetupChecklist = invoices.length === 0 || completedTasks < 3;
+  const setupPct = Math.round((completedTasks / setupTasks.length) * 100);
+  const showSetupChecklist = !checklistDismissed && completedTasks < setupTasks.length;
 
   return (
     <div className="space-y-6">
@@ -217,23 +227,45 @@ export const DashboardView: React.FC<{
         </div>
       )}
 
-      {/* Business Launch Checklist for New Workspaces */}
+      {/* First-Time Guided Setup Checklist */}
       {showSetupChecklist && (
         <Card className="p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                Workspace Launch Checklist
+                Getting Started Checklist
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Complete these steps to start issuing GST invoices and collecting payments online.
+                Follow these quick steps to launch your GST invoicing and direct UPI collection.
               </p>
             </div>
-            <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
-              {completedTasks} / {setupTasks.length} completed
-            </span>
+            <div className="flex items-center gap-3">
+              <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                {completedTasks} / {setupTasks.length} completed ({setupPct}%)
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setChecklistDismissed(true);
+                  try {
+                    localStorage.setItem(`vf-setup-dismissed-${organization.id}`, '1');
+                  } catch {
+                    // Ignore storage error
+                  }
+                }}
+                className="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
-          <div className="mt-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="mb-4 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+            <div
+              className="h-full rounded-full bg-indigo-600 transition-all dark:bg-indigo-500"
+              style={{ width: `${setupPct}%` }}
+            />
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
             {setupTasks.map((task) => (
               <button
                 key={task.label}

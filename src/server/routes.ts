@@ -56,10 +56,13 @@ import {
   encryptSecret,
   hashPassword,
   maskSecret,
+  passwordHashFingerprint,
   signClientSessionToken,
+  signPasswordResetToken,
   signSessionToken,
   verifyClientSessionToken,
   verifyPassword,
+  verifyPasswordResetToken,
 } from './crypto-utils.ts';
 import {
   assertSafeGstnBaseUrl,
@@ -68,6 +71,7 @@ import {
   validateGstnBaseUrlSyntax,
 } from './gstn-client.ts';
 import { dispatchEmail, processEmailJobQueue, scheduleInvoiceReminders } from './mailer.ts';
+import { checkOrgPlanLimit } from './plan-limits.ts';
 import {
   buildPayuCheckoutSession,
   buildZohoPaymentSession,
@@ -80,6 +84,7 @@ import { ensureUserSeeded } from './seed.ts';
 import {
   createSubscriptionRenewalInvoiceAndEmail,
   runExpiringSubscriptionCheck,
+  sendPasswordResetEmail,
   sendPlatformEmail,
   sendWelcomeEmail,
 } from './saas-mailer.ts';
@@ -841,6 +846,82 @@ export function createApiRouter(): Router {
       });
     }
     res.json({ ok: true, updatedOrgId: orgId });
+  });
+
+  router.post('/auth/forgot-password', async (req, res: Response) => {
+    const schema = z.object({ email: z.string().email() });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    const genericMsg = 'If an account matches this email, a password reset link has been sent (valid for 30 minutes).';
+    try {
+      const normalized = parsed.data.email.trim().toLowerCase();
+      const [userRow] = await db.select().from(users).where(eq(users.email, normalized));
+      if (!userRow || !userRow.isActive) {
+        res.json({ ok: true, message: genericMsg });
+        return;
+      }
+      const token = signPasswordResetToken({
+        userId: userRow.id,
+        email: userRow.email,
+        passwordHash: userRow.passwordHash || '',
+      });
+      const baseUrl =
+        process.env['APP_URL'] && process.env['APP_URL'] !== 'MY_APP_URL'
+          ? process.env['APP_URL'].replace(/\/$/, '')
+          : `${req.protocol}://${req.get('host')}`;
+      const resetUrl = `${baseUrl}/?resetToken=${encodeURIComponent(token)}`;
+      void sendPasswordResetEmail({
+        name: userRow.name,
+        email: userRow.email,
+        resetUrl,
+      }).catch((err) => {
+        console.error('Password reset email error:', err);
+      });
+      res.json({ ok: true, message: genericMsg });
+    } catch (err) {
+      console.error('Forgot password error:', err);
+      res.status(500).json({ error: 'Unable to process reset request right now.' });
+    }
+  });
+
+  router.post('/auth/reset-password', async (req, res: Response) => {
+    const schema = z.object({
+      token: z.string().min(10),
+      newPassword: z.string().min(6),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Valid reset token and password (min 6 characters) are required.' });
+      return;
+    }
+    try {
+      const payload = verifyPasswordResetToken(parsed.data.token.trim());
+      if (!payload) {
+        res.status(400).json({ error: 'This password reset link is invalid or has expired. Please request a new one.' });
+        return;
+      }
+      const [userRow] = await db.select().from(users).where(eq(users.id, payload.userId));
+      if (!userRow || !userRow.isActive || userRow.email.toLowerCase() !== payload.email.toLowerCase()) {
+        res.status(400).json({ error: 'This password reset link is no longer valid.' });
+        return;
+      }
+      if (passwordHashFingerprint(userRow.passwordHash || '') !== payload.pwFingerprint) {
+        res.status(400).json({ error: 'This reset link has already been used. Please request a new one if needed.' });
+        return;
+      }
+      const newHash = hashPassword(parsed.data.newPassword);
+      await db
+        .update(users)
+        .set({ passwordHash: newHash })
+        .where(eq(users.id, userRow.id));
+      res.json({ ok: true, message: 'Password updated successfully. You can now sign in with your new password.' });
+    } catch (err) {
+      console.error('Reset password error:', err);
+      res.status(500).json({ error: 'Failed to reset password.' });
+    }
   });
 
   router.post('/auth/login', async (req, res: Response) => {
@@ -1684,6 +1765,25 @@ export function createApiRouter(): Router {
       return;
     }
     try {
+      if (!req.isPlatformAdmin) {
+        const userOrgs = await db
+          .select({ id: organizations.id })
+          .from(organizations)
+          .where(eq(organizations.ownerUserId, req.dbUserId!))
+          .orderBy(organizations.id)
+          .limit(1);
+        if (userOrgs[0]) {
+          const limitCheck = await checkOrgPlanLimit({
+            orgId: userOrgs[0].id,
+            ownerUserId: req.dbUserId!,
+            resource: 'businesses',
+          });
+          if (!limitCheck.allowed) {
+            res.status(403).json({ error: limitCheck.message, code: 'PLAN_LIMIT_REACHED', limitInfo: limitCheck });
+            return;
+          }
+        }
+      }
       const slug = `${parsed.data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`;
       const [org] = await db
         .insert(organizations)
@@ -1792,6 +1892,13 @@ export function createApiRouter(): Router {
     if (!check.valid) {
       res.status(400).json({ error: check.error });
       return;
+    }
+    if (!req.isPlatformAdmin) {
+      const limitCheck = await checkOrgPlanLimit({ orgId: req.orgId!, resource: 'branches' });
+      if (!limitCheck.allowed) {
+        res.status(403).json({ error: limitCheck.message, code: 'PLAN_LIMIT_REACHED', limitInfo: limitCheck });
+        return;
+      }
     }
     const [row] = await db
       .insert(branches)
@@ -2038,6 +2145,13 @@ export function createApiRouter(): Router {
       return;
     }
     const orgId = req.orgId!;
+    if (!req.isPlatformAdmin) {
+      const limitCheck = await checkOrgPlanLimit({ orgId, resource: 'teamUsers' });
+      if (!limitCheck.allowed) {
+        res.status(403).json({ error: limitCheck.message, code: 'PLAN_LIMIT_REACHED', limitInfo: limitCheck });
+        return;
+      }
+    }
     const emailLower = parsed.data.email.trim().toLowerCase();
     const passHash = hashPassword(parsed.data.password);
 
@@ -2498,6 +2612,13 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid warehouse details' });
       return;
     }
+    if (!req.isPlatformAdmin) {
+      const limitCheck = await checkOrgPlanLimit({ orgId: req.orgId!, resource: 'warehouses' });
+      if (!limitCheck.allowed) {
+        res.status(403).json({ error: limitCheck.message, code: 'PLAN_LIMIT_REACHED', limitInfo: limitCheck });
+        return;
+      }
+    }
     const [row] = await db.insert(warehouses).values({ orgId: req.orgId!, ...parsed.data }).returning();
     res.status(201).json(row);
   });
@@ -2557,6 +2678,13 @@ export function createApiRouter(): Router {
     }
     try {
       const orgId = req.orgId!;
+      if (!req.isPlatformAdmin) {
+        const limitCheck = await checkOrgPlanLimit({ orgId, resource: 'invoicesPerMonth' });
+        if (!limitCheck.allowed) {
+          res.status(403).json({ error: limitCheck.message, code: 'PLAN_LIMIT_REACHED', limitInfo: limitCheck });
+          return;
+        }
+      }
       const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
       const data = parsed.data;
       const [partyRecord] = await db.select().from(parties).where(and(eq(parties.id, data.partyId), eq(parties.orgId, orgId)));
