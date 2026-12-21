@@ -1,0 +1,372 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { toast, Toaster } from 'sonner';
+import { AdminPortalView } from './components/AdminPortalView.tsx';
+import { AppShell } from './components/AppShell.tsx';
+import { CommercialLandingPage, type PendingGoogleOnboarding } from './components/CommercialLandingPage.tsx';
+import { DashboardView } from './components/DashboardView.tsx';
+import { InvoiceEditorView } from './components/InvoiceEditorView.tsx';
+import { InvoicesView } from './components/InvoicesView.tsx';
+import { NotificationsAndEmailsView } from './components/NotificationsAndEmailsView.tsx';
+import {
+  ExpensesView,
+  InventoryView,
+  ItemsView,
+  PurchasesView,
+  TimeTrackingView,
+} from './components/OperationsView.tsx';
+import { PartiesView } from './components/PartiesView.tsx';
+import { PaymentsView } from './components/PaymentsView.tsx';
+import { PosView } from './components/PosView.tsx';
+import {
+  ClientLoginPortal,
+  PublicCustomerPortal,
+  PublicSharePage,
+  PublicStorefront,
+  StoreManagerView,
+} from './components/PublicPortalsAndStoreView.tsx';
+import { ReportsView } from './components/ReportsView.tsx';
+import {
+  CreditDebitNotesView,
+  QuotesView,
+  RecurringView,
+} from './components/SalesModulesView.tsx';
+import { ImportExportView, SettingsView } from './components/SettingsAndImportView.tsx';
+import { SubscriptionBillingView } from './components/SubscriptionBillingView.tsx';
+import { SkeletonRows } from './components/ui/primitives.tsx';
+import { authFetch, completeCommercialOnboarding, logOut, subscribeAuthState, type SessionUser } from './lib/firebase.ts';
+import type { InvoiceRecord, NavView, Organization, OrgRole, WorkspaceData } from './types/app.ts';
+
+export default function App() {
+  // Public routes via URL query parameters (works cleanly in iframe/SPA without path issues)
+  const params = new URLSearchParams(window.location.search);
+  const publicShareToken = params.get('share');
+  const publicPortalToken = params.get('portal');
+  const publicStoreSlug = params.get('store');
+  const isClientPortalUrl = params.get('client') === '1';
+
+  const [clientPortalMode, setClientPortalMode] = useState(isClientPortalUrl);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem('vf-theme') === 'dark';
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    localStorage.setItem('vf-theme', darkMode ? 'dark' : 'light');
+  }, [darkMode]);
+
+  if (publicShareToken) {
+    return (
+      <>
+        <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+        <PublicSharePage token={publicShareToken} />
+      </>
+    );
+  }
+  if (publicPortalToken) {
+    return (
+      <>
+        <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+        <PublicCustomerPortal portalToken={publicPortalToken} />
+      </>
+    );
+  }
+  if (publicStoreSlug) {
+    return (
+      <>
+        <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+        <PublicStorefront slug={publicStoreSlug} />
+      </>
+    );
+  }
+  if (clientPortalMode) {
+    return (
+      <>
+        <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+        <ClientLoginPortal
+          onBackToLanding={() => {
+            setClientPortalMode(false);
+            if (window.location.search.includes('client=1')) {
+              window.history.replaceState({}, '', window.location.pathname);
+            }
+          }}
+        />
+      </>
+    );
+  }
+
+  return (
+    <AuthenticatedApp
+      darkMode={darkMode}
+      onToggleDark={() => setDarkMode((d) => !d)}
+      onOpenClientPortal={() => setClientPortalMode(true)}
+    />
+  );
+}
+
+const AuthenticatedApp: React.FC<{
+  darkMode: boolean;
+  onToggleDark: () => void;
+  onOpenClientPortal: () => void;
+}> = ({
+  darkMode,
+  onToggleDark,
+  onOpenClientPortal,
+}) => {
+  const [sessionUser, setSessionUser] = useState<SessionUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [organizations, setOrganizations] = useState<Organization[]>([]);
+  const [activeOrgId, setActiveOrgId] = useState<number>(0);
+  const [workspace, setWorkspace] = useState<WorkspaceData | null>(null);
+  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+  const [activeView, setActiveView] = useState<NavView>('dashboard');
+  const [editingInvoiceId, setEditingInvoiceId] = useState<number | undefined>(undefined);
+  const [cloneSource, setCloneSource] = useState<InvoiceRecord | undefined>(undefined);
+  const [simulatedRole, setSimulatedRole] = useState<OrgRole>('Admin');
+  const [pendingPosCount, setPendingPosCount] = useState(0);
+  const pendingGoogleOnboardingRef = useRef<PendingGoogleOnboarding | null>(null);
+
+  useEffect(() => {
+    return subscribeAuthState((u) => {
+      setSessionUser(u);
+      setAuthReady(true);
+    });
+  }, []);
+
+  const loadBootstrap = useCallback(async () => {
+    if (!sessionUser) return;
+    setLoadingWorkspace(true);
+    try {
+      if (pendingGoogleOnboardingRef.current) {
+        const pending = pendingGoogleOnboardingRef.current;
+        pendingGoogleOnboardingRef.current = null;
+        await completeCommercialOnboarding(pending);
+      }
+      const resp = await authFetch('/api/bootstrap');
+      if (resp.status === 401) {
+        toast.error('Session expired. Please sign in again.');
+        await logOut();
+        return;
+      }
+      if (!resp.ok) throw new Error('Bootstrap failed');
+      const data = (await resp.json()) as { organizations: Organization[] };
+      setOrganizations(data.organizations);
+      if (data.organizations.length > 0) {
+        const chosen = data.organizations.find((o) => o.id === activeOrgId)?.id ?? data.organizations[0].id;
+        setActiveOrgId(chosen);
+      }
+    } catch (err) {
+      console.error(err);
+      toast.error('Unable to reach server. Retrying or check your connection.');
+    } finally {
+      setLoadingWorkspace(false);
+    }
+  }, [sessionUser, activeOrgId]);
+
+  const loadWorkspace = useCallback(async (orgId: number) => {
+    if (!sessionUser || !orgId) return;
+    setLoadingWorkspace(true);
+    try {
+      const resp = await authFetch('/api/workspace', { orgId });
+      if (resp.status === 401) {
+        toast.error('Session expired. Please sign in again.');
+        await logOut();
+        return;
+      }
+      if (!resp.ok) throw new Error('Workspace fetch failed');
+      const data = (await resp.json()) as WorkspaceData;
+      setWorkspace(data);
+      setSimulatedRole(data.role || 'Admin');
+    } catch (err) {
+      console.error(err);
+      toast.error('Failed to load workspace data.');
+    } finally {
+      setLoadingWorkspace(false);
+    }
+  }, [sessionUser]);
+
+  useEffect(() => {
+    if (sessionUser) {
+      loadBootstrap();
+    } else {
+      setOrganizations([]);
+      setWorkspace(null);
+      setActiveOrgId(0);
+    }
+  }, [sessionUser]);
+
+  useEffect(() => {
+    if (activeOrgId > 0) {
+      loadWorkspace(activeOrgId);
+    }
+  }, [activeOrgId, loadWorkspace]);
+
+  const handleNavigate = useCallback((view: NavView, invoiceId?: number, cloneFrom?: InvoiceRecord) => {
+    setActiveView(view);
+    setEditingInvoiceId(invoiceId);
+    setCloneSource(cloneFrom);
+  }, []);
+
+  const handleMarkAllRead = async () => {
+    if (!workspace) return;
+    await authFetch('/api/notifications/read-all', { method: 'POST', orgId: workspace.organization.id });
+    loadWorkspace(workspace.organization.id);
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
+        <div className="w-64">
+          <SkeletonRows rows={3} />
+        </div>
+      </div>
+    );
+  }
+
+  if (!sessionUser) {
+    return (
+      <>
+        <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+        <CommercialLandingPage
+          onSetPendingGoogleOnboarding={(payload) => {
+            pendingGoogleOnboardingRef.current = payload;
+          }}
+          onOpenClientPortal={onOpenClientPortal}
+        />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+      <AppShell
+        organizations={organizations}
+        activeOrgId={activeOrgId}
+        onSwitchOrg={(id) => {
+          setActiveOrgId(id);
+          setActiveView('dashboard');
+        }}
+        workspace={workspace}
+        activeView={activeView}
+        onNavigate={handleNavigate}
+        userEmail={sessionUser.email || ''}
+        userName={sessionUser.name || sessionUser.email?.split('@')[0] || 'User'}
+        darkMode={darkMode}
+        onToggleDark={onToggleDark}
+        effectiveRole={simulatedRole}
+        onChangeSimulatedRole={setSimulatedRole}
+        onMarkAllRead={handleMarkAllRead}
+        pendingPosCount={pendingPosCount}
+      >
+        {!workspace || (loadingWorkspace && workspace.organization.id !== activeOrgId) ? (
+          <div className="rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+            <SkeletonRows rows={8} />
+          </div>
+        ) : (
+          <>
+            {activeView === 'dashboard' && <DashboardView workspace={workspace} onNavigate={handleNavigate} />}
+            {activeView === 'invoices' && (
+              <InvoicesView
+                workspace={workspace}
+                onNavigate={handleNavigate}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+              />
+            )}
+            {activeView === 'invoice-editor' && (
+              <InvoiceEditorView
+                workspace={workspace}
+                invoiceId={editingInvoiceId}
+                cloneFrom={cloneSource}
+                onNavigate={handleNavigate}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+              />
+            )}
+            {activeView === 'quotes' && (
+              <QuotesView
+                workspace={workspace}
+                onNavigate={handleNavigate}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+              />
+            )}
+            {activeView === 'recurring' && (
+              <RecurringView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'payments' && (
+              <PaymentsView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'notes' && (
+              <CreditDebitNotesView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'parties' && (
+              <PartiesView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'items' && (
+              <ItemsView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'inventory' && (
+              <InventoryView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'purchases' && (
+              <PurchasesView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'expenses' && (
+              <ExpensesView
+                workspace={workspace}
+                onNavigate={handleNavigate}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+              />
+            )}
+            {activeView === 'time-tracking' && (
+              <TimeTrackingView
+                workspace={workspace}
+                onNavigate={handleNavigate}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+              />
+            )}
+            {activeView === 'pos' && (
+              <PosView
+                workspace={workspace}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+                onPendingChange={setPendingPosCount}
+              />
+            )}
+            {activeView === 'store' && (
+              <StoreManagerView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'reports' && <ReportsView workspace={workspace} />}
+            {activeView === 'notifications' && (
+              <NotificationsAndEmailsView
+                workspace={workspace}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+              />
+            )}
+            {activeView === 'import-export' && (
+              <ImportExportView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'billing' && (
+              <SubscriptionBillingView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
+            {activeView === 'admin' && (
+              <AdminPortalView
+                workspace={workspace}
+                effectiveRole={simulatedRole}
+                onChangeSimulatedRole={setSimulatedRole}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+                onReloadBootstrap={loadBootstrap}
+              />
+            )}
+            {activeView === 'settings' && (
+              <SettingsView
+                workspace={workspace}
+                effectiveRole={simulatedRole}
+                onChangeSimulatedRole={setSimulatedRole}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+                onReloadBootstrap={loadBootstrap}
+              />
+            )}
+          </>
+        )}
+      </AppShell>
+    </>
+  );
+};

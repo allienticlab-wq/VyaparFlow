@@ -1,0 +1,6 @@
+{
+  "name": "VyaparFlow GST",
+  "description": "Production-grade Indian GST Invoice, Billing, POS, Inventory, and Accounting Management suite with live PDF templates, automated email reminders, UPI QR payments, and GSTR-1/3B compliance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
