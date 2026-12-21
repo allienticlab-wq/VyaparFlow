@@ -77,6 +77,12 @@ import {
   verifyZohoWebhookSignature,
 } from './payment-sdks.ts';
 import { ensureUserSeeded } from './seed.ts';
+import {
+  createSubscriptionRenewalInvoiceAndEmail,
+  runExpiringSubscriptionCheck,
+  sendPlatformEmail,
+  sendWelcomeEmail,
+} from './saas-mailer.ts';
 
 function hashPasscode(code: string): string {
   const salt = crypto.randomBytes(8).toString('hex');
@@ -657,7 +663,7 @@ export function createApiRouter(): Router {
           branch: z.string().max(120).optional(),
         })
         .optional(),
-      planId: z.enum(['starter', 'growth', 'enterprise']).optional(),
+      planId: z.enum(['free', 'starter', 'growth', 'enterprise']).optional(),
       billingCycle: z.enum(['monthly', 'annual']).optional(),
       includeDemoData: z.boolean().optional(),
     });
@@ -720,10 +726,23 @@ export function createApiRouter(): Router {
         upiVpa: parsed.data.upiVpa,
         upiPayeeName: parsed.data.upiPayeeName,
         bankDetails: parsed.data.bankDetails,
-        planId: parsed.data.planId,
+        planId: parsed.data.planId ?? 'free',
         billingCycle: parsed.data.billingCycle,
         includeDemoData: parsed.data.includeDemoData,
       });
+
+      const chosenPlan: PlanId = parsed.data.planId ?? 'free';
+      const welcomeTrialEnd = chosenPlan === 'free' ? null : new Date(Date.now() + 14 * 86400_000);
+      void sendWelcomeEmail({
+        name: userRow.name,
+        email: userRow.email,
+        businessName: parsed.data.businessName || `${userRow.name} Enterprises`,
+        planId: chosenPlan,
+        trialEndsAt: welcomeTrialEnd,
+      }).catch((mailErr) => {
+        console.error('Welcome email dispatch failed:', mailErr);
+      });
+
       const token = signSessionToken({
         uid: userRow.uid,
         userId: userRow.id,
@@ -755,7 +774,7 @@ export function createApiRouter(): Router {
       city: z.string().optional(),
       phone: z.string().optional(),
       upiVpa: z.string().optional(),
-      planId: z.enum(['starter', 'growth', 'enterprise']).default('growth'),
+      planId: z.enum(['free', 'starter', 'growth', 'enterprise']).default('free'),
       billingCycle: z.enum(['monthly', 'annual']).default('monthly'),
       includeDemoData: z.boolean().optional(),
     });
@@ -1160,10 +1179,11 @@ export function createApiRouter(): Router {
 
   router.post('/subscription/checkout', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
-      planId: z.enum(['starter', 'growth', 'enterprise']),
+      planId: z.enum(['free', 'starter', 'growth', 'enterprise']),
       billingCycle: z.enum(['monthly', 'annual']),
       provider: z.enum(['payu', 'zoho_payments']).default('payu'),
       gatewayRef: z.string().optional(),
+      pendingInvoiceId: z.number().int().positive().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1174,16 +1194,18 @@ export function createApiRouter(): Router {
     const orgId = req.orgId!;
     const planId: PlanId = parsed.data.planId;
     const billingCycle: BillingCycle = parsed.data.billingCycle;
-    const subtotalInr = getPlanPriceInr(planId, billingCycle);
-    const gstInr = Math.round(subtotalInr * 0.18 * 100) / 100;
-    const totalInr = Math.round((subtotalInr + gstInr) * 100) / 100;
+    const isFree = planId === 'free';
+    const subtotalInr = isFree ? 0 : getPlanPriceInr(planId, billingCycle);
+    const gstInr = isFree ? 0 : Math.round(subtotalInr * 0.18 * 100) / 100;
+    const totalInr = isFree ? 0 : Math.round((subtotalInr + gstInr) * 100) / 100;
 
     const now = new Date();
-    const periodDays = billingCycle === 'annual' ? 365 : 30;
+    const periodDays = isFree ? 3650 : billingCycle === 'annual' ? 365 : 30;
     const periodEnd = new Date(now.getTime() + periodDays * 86400_000);
-    const ref =
-      parsed.data.gatewayRef?.trim() ||
-      `${parsed.data.provider === 'zoho_payments' ? 'ZPAY' : 'PAYU'}-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const ref = isFree
+      ? `FREE-PLAN-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
+      : parsed.data.gatewayRef?.trim() ||
+        `${parsed.data.provider === 'zoho_payments' ? 'ZPAY' : 'PAYU'}-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
     let [sub] = await db.select().from(subscriptions).where(eq(subscriptions.orgId, orgId));
     if (sub) {
@@ -1196,9 +1218,9 @@ export function createApiRouter(): Router {
           priceInr: subtotalInr,
           currentPeriodStart: now,
           currentPeriodEnd: periodEnd,
-          paymentProvider: parsed.data.provider,
+          paymentProvider: isFree ? 'free' : parsed.data.provider,
           lastPaymentRef: ref,
-          autoRenew: true,
+          autoRenew: !isFree,
           updatedAt: now,
         })
         .where(eq(subscriptions.id, sub.id))
@@ -1216,51 +1238,429 @@ export function createApiRouter(): Router {
           trialEndsAt: now,
           currentPeriodStart: now,
           currentPeriodEnd: periodEnd,
-          paymentProvider: parsed.data.provider,
+          paymentProvider: isFree ? 'free' : parsed.data.provider,
           lastPaymentRef: ref,
-          autoRenew: true,
+          autoRenew: !isFree,
         })
         .returning();
       sub = created;
     }
 
-    const receiptNumber = `VF-SUB-${String(Date.now()).slice(-6)}`;
-    const [receipt] = await db
-      .insert(subscriptionInvoices)
-      .values({
-        orgId,
-        subscriptionId: sub.id,
-        receiptNumber,
-        planId,
-        billingCycle,
-        subtotalInr,
-        gstInr,
-        totalInr,
-        paymentProvider: parsed.data.provider,
-        gatewayRef: ref,
-        status: 'paid',
-        paidAt: now,
-      })
-      .returning();
+    let receipt;
+    if (parsed.data.pendingInvoiceId && !isFree) {
+      const [existingPending] = await db
+        .select()
+        .from(subscriptionInvoices)
+        .where(
+          and(
+            eq(subscriptionInvoices.id, parsed.data.pendingInvoiceId),
+            eq(subscriptionInvoices.orgId, orgId),
+            inArray(subscriptionInvoices.status, ['pending', 'overdue']),
+          ),
+        );
+      if (existingPending) {
+        const [settled] = await db
+          .update(subscriptionInvoices)
+          .set({
+            status: 'paid',
+            paymentProvider: parsed.data.provider,
+            gatewayRef: ref,
+            paidAt: now,
+          })
+          .where(eq(subscriptionInvoices.id, existingPending.id))
+          .returning();
+        receipt = settled;
+      }
+    }
+
+    if (!receipt) {
+      const receiptNumber = isFree
+        ? `VF-FREE-${String(Date.now()).slice(-6)}`
+        : `VF-SUB-${String(Date.now()).slice(-6)}`;
+      const [createdReceipt] = await db
+        .insert(subscriptionInvoices)
+        .values({
+          orgId,
+          subscriptionId: sub.id,
+          receiptNumber,
+          planId,
+          billingCycle,
+          subtotalInr,
+          gstInr,
+          totalInr,
+          paymentProvider: isFree ? 'free' : parsed.data.provider,
+          gatewayRef: ref,
+          status: 'paid',
+          paidAt: now,
+        })
+        .returning();
+      receipt = createdReceipt;
+    }
 
     await db.insert(notifications).values({
       orgId,
       userId: req.dbUserId!,
-      title: 'Commercial Plan Activated',
-      message: `Upgraded to ${planId.toUpperCase()} (${billingCycle}) — Receipt ${receiptNumber} (${formatINR(totalInr)} incl. 18% GST).`,
+      title: isFree ? 'Switched to Free Forever Plan' : 'Commercial Plan Activated',
+      message: isFree
+        ? `Your workspace is now on the Free Forever plan (₹0/month).`
+        : `Activated ${planId.toUpperCase()} (${billingCycle}) — Receipt ${receipt.receiptNumber} (${formatINR(receipt.totalInr)} incl. 18% GST).`,
       category: 'success',
       linkView: 'billing',
     });
 
-    await logAudit(req, orgId, 'SUBSCRIPTION_UPGRADED', 'subscription', sub.id, {
+    await logAudit(req, orgId, isFree ? 'SUBSCRIPTION_SWITCHED_FREE' : 'SUBSCRIPTION_UPGRADED', 'subscription', sub.id, {
       planId,
       billingCycle,
-      provider: parsed.data.provider,
-      totalInr,
-      receiptNumber,
+      provider: isFree ? 'free' : parsed.data.provider,
+      totalInr: receipt.totalInr,
+      receiptNumber: receipt.receiptNumber,
     });
 
     res.status(201).json({ subscription: sub, receipt });
+  });
+
+  // ---------------- PLATFORM ADMIN: SAAS CUSTOMER MANAGEMENT & SMTP ----------------
+  router.get('/admin/saas/overview', requireAuth, requirePlatformAdmin, async (_req: AuthRequest, res: Response) => {
+    try {
+      const [allOrgs, allUsers, allSubs, allSubInvoices, allInvoiceCounts] = await Promise.all([
+        db.select().from(organizations).orderBy(desc(organizations.id)),
+        db.select({
+          id: users.id,
+          name: users.name,
+          email: users.email,
+          isActive: users.isActive,
+          isPlatformAdmin: users.isPlatformAdmin,
+          lastLoginAt: users.lastLoginAt,
+          createdAt: users.createdAt,
+        }).from(users),
+        db.select().from(subscriptions),
+        db.select().from(subscriptionInvoices).orderBy(desc(subscriptionInvoices.id)),
+        db
+          .select({
+            orgId: invoices.orgId,
+            count: sql<number>`count(*)::int`,
+          })
+          .from(invoices)
+          .groupBy(invoices.orgId),
+      ]);
+
+      const userMap = new Map(allUsers.map((u) => [u.id, u]));
+      const subMap = new Map(allSubs.map((s) => [s.orgId, s]));
+      const countMap = new Map(allInvoiceCounts.map((c) => [c.orgId, Number(c.count)]));
+      const orgMap = new Map(allOrgs.map((o) => [o.id, o]));
+
+      const customers = allOrgs.map((org) => {
+        const owner = userMap.get(org.ownerUserId);
+        const sub = subMap.get(org.id);
+        const orgSubInvoices = allSubInvoices.filter((si) => si.orgId === org.id);
+        const totalPaidInr = orgSubInvoices
+          .filter((si) => si.status === 'paid')
+          .reduce((acc, si) => acc + Number(si.totalInr || 0), 0);
+        const pendingDueInr = orgSubInvoices
+          .filter((si) => si.status === 'pending' || si.status === 'overdue')
+          .reduce((acc, si) => acc + Number(si.totalInr || 0), 0);
+        const pendingInvoiceCount = orgSubInvoices.filter(
+          (si) => si.status === 'pending' || si.status === 'overdue',
+        ).length;
+
+        return {
+          orgId: org.id,
+          orgName: org.name,
+          legalName: org.legalName,
+          gstin: org.gstin,
+          city: org.city,
+          ownerUserId: org.ownerUserId,
+          ownerName: owner?.name || 'Unknown',
+          ownerEmail: owner?.email || org.email || '',
+          ownerActive: owner ? Boolean(owner.isActive) : true,
+          ownerIsPlatformAdmin: owner ? Boolean(owner.isPlatformAdmin) : false,
+          ownerLastLoginAt: owner?.lastLoginAt || null,
+          planId: (sub?.planId || 'free') as PlanId,
+          billingCycle: (sub?.billingCycle || 'monthly') as BillingCycle,
+          status: sub?.status || 'active',
+          priceInr: Number(sub?.priceInr || 0),
+          trialEndsAt: sub?.trialEndsAt || null,
+          currentPeriodEnd: sub?.currentPeriodEnd || null,
+          paymentProvider: sub?.paymentProvider || 'free',
+          invoicesCreated: countMap.get(org.id) || 0,
+          totalPaidInr: Math.round(totalPaidInr * 100) / 100,
+          pendingDueInr: Math.round(pendingDueInr * 100) / 100,
+          pendingInvoiceCount,
+          createdAt: org.createdAt,
+        };
+      });
+
+      let mrrInr = 0;
+      let paidActiveCount = 0;
+      let trialingCount = 0;
+      let freeCount = 0;
+      for (const c of customers) {
+        if (c.planId === 'free') {
+          freeCount += 1;
+        } else if (c.status === 'trialing') {
+          trialingCount += 1;
+        } else if (c.status === 'active') {
+          paidActiveCount += 1;
+          mrrInr += c.billingCycle === 'annual' ? c.priceInr / 12 : c.priceInr;
+        }
+      }
+      const totalCollectedInr = allSubInvoices
+        .filter((si) => si.status === 'paid')
+        .reduce((acc, si) => acc + Number(si.totalInr || 0), 0);
+      const totalPendingInr = allSubInvoices
+        .filter((si) => si.status === 'pending' || si.status === 'overdue')
+        .reduce((acc, si) => acc + Number(si.totalInr || 0), 0);
+
+      const enrichedInvoices = allSubInvoices.map((si) => {
+        const org = orgMap.get(si.orgId);
+        const owner = org ? userMap.get(org.ownerUserId) : undefined;
+        return {
+          ...si,
+          orgName: org?.name || `Org #${si.orgId}`,
+          ownerEmail: owner?.email || org?.email || '',
+        };
+      });
+
+      res.json({
+        kpis: {
+          totalBusinesses: customers.length,
+          paidActiveCount,
+          trialingCount,
+          freeCount,
+          mrrInr: Math.round(mrrInr * 100) / 100,
+          totalCollectedInr: Math.round(totalCollectedInr * 100) / 100,
+          totalPendingInr: Math.round(totalPendingInr * 100) / 100,
+          pendingInvoiceCount: allSubInvoices.filter((si) => si.status === 'pending' || si.status === 'overdue').length,
+        },
+        customers,
+        invoices: enrichedInvoices,
+      });
+    } catch (err) {
+      console.error('SaaS overview error:', err);
+      res.status(500).json({ error: 'Failed to load SaaS customer overview' });
+    }
+  });
+
+  router.post('/admin/saas/subscriptions/:orgId/update', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
+    const orgId = Number(req.params['orgId']);
+    if (!Number.isInteger(orgId) || orgId <= 0) {
+      res.status(400).json({ error: 'Invalid organization ID' });
+      return;
+    }
+    const schema = z.object({
+      planId: z.enum(['free', 'starter', 'growth', 'enterprise']).optional(),
+      billingCycle: z.enum(['monthly', 'annual']).optional(),
+      status: z.enum(['free', 'trialing', 'active', 'past_due', 'cancelled']).optional(),
+      extendDays: z.number().int().min(-365).max(3650).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid subscription update' });
+      return;
+    }
+    try {
+      const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.orgId, orgId));
+      if (!sub) {
+        res.status(404).json({ error: 'Subscription not found for this organization' });
+        return;
+      }
+      const nextPlanId = (parsed.data.planId ?? sub.planId) as PlanId;
+      const nextCycle = (parsed.data.billingCycle ?? sub.billingCycle) as BillingCycle;
+      const nextStatus = parsed.data.status === 'free' ? 'active' : (parsed.data.status ?? sub.status);
+      const nextPriceInr = nextPlanId === 'free' ? 0 : getPlanPriceInr(nextPlanId, nextCycle);
+      const baseEndMs = Math.max(Date.now(), new Date(sub.currentPeriodEnd).getTime());
+      const nextEnd = parsed.data.extendDays
+        ? new Date(baseEndMs + parsed.data.extendDays * 86400_000)
+        : nextPlanId === 'free' && sub.planId !== 'free'
+          ? new Date(Date.now() + 3650 * 86400_000)
+          : new Date(sub.currentPeriodEnd);
+
+      const [updated] = await db
+        .update(subscriptions)
+        .set({
+          planId: nextPlanId,
+          billingCycle: nextCycle,
+          status: nextStatus,
+          priceInr: nextPriceInr,
+          currentPeriodEnd: nextEnd,
+          trialEndsAt: nextStatus === 'trialing' ? nextEnd : sub.trialEndsAt,
+          autoRenew: nextPlanId !== 'free' && nextStatus === 'active',
+          updatedAt: new Date(),
+        })
+        .where(eq(subscriptions.id, sub.id))
+        .returning();
+
+      res.json({ subscription: updated });
+    } catch (err) {
+      console.error('SaaS subscription update error:', err);
+      res.status(500).json({ error: 'Failed to update subscription' });
+    }
+  });
+
+  router.post('/admin/saas/users/:userId/toggle-active', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
+    const targetUserId = Number(req.params['userId']);
+    if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+      res.status(400).json({ error: 'Invalid user ID' });
+      return;
+    }
+    if (targetUserId === req.dbUserId) {
+      res.status(400).json({ error: 'You cannot suspend your own active admin account' });
+      return;
+    }
+    const [target] = await db.select().from(users).where(eq(users.id, targetUserId));
+    if (!target) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    const nextActive = typeof req.body?.isActive === 'boolean' ? req.body.isActive : !target.isActive;
+    const [updated] = await db
+      .update(users)
+      .set({ isActive: nextActive })
+      .where(eq(users.id, targetUserId))
+      .returning({
+        id: users.id,
+        email: users.email,
+        name: users.name,
+        isActive: users.isActive,
+      });
+    res.json({ user: updated });
+  });
+
+  router.post('/admin/saas/subscriptions/:orgId/send-invoice', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
+    const orgId = Number(req.params['orgId']);
+    if (!Number.isInteger(orgId) || orgId <= 0) {
+      res.status(400).json({ error: 'Invalid organization ID' });
+      return;
+    }
+    const schema = z.object({
+      planId: z.enum(['starter', 'growth', 'enterprise']).optional(),
+      billingCycle: z.enum(['monthly', 'annual']).optional(),
+      dueDays: z.number().int().min(1).max(60).optional(),
+      notes: z.string().max(400).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid invoice request' });
+      return;
+    }
+    try {
+      const result = await createSubscriptionRenewalInvoiceAndEmail({
+        orgId,
+        planId: parsed.data.planId,
+        billingCycle: parsed.data.billingCycle,
+        dueDays: parsed.data.dueDays ?? 7,
+        notes: parsed.data.notes,
+        markPastDueIfExpired: false,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create & email renewal invoice' });
+    }
+  });
+
+  router.post('/admin/saas/invoices/:invoiceId/mark-paid', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
+    const invoiceId = Number(req.params['invoiceId']);
+    if (!Number.isInteger(invoiceId) || invoiceId <= 0) {
+      res.status(400).json({ error: 'Invalid invoice ID' });
+      return;
+    }
+    const schema = z.object({
+      paymentProvider: z.enum(['payu', 'zoho_payments', 'bank_transfer', 'upi', 'manual']).default('manual'),
+      gatewayRef: z.string().max(120).optional(),
+    });
+    const parsed = schema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid payment settlement payload' });
+      return;
+    }
+    try {
+      const [inv] = await db.select().from(subscriptionInvoices).where(eq(subscriptionInvoices.id, invoiceId));
+      if (!inv) {
+        res.status(404).json({ error: 'Subscription invoice not found' });
+        return;
+      }
+      const now = new Date();
+      const ref = parsed.data.gatewayRef?.trim() || `ADM-PAID-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const [updatedInv] = await db
+        .update(subscriptionInvoices)
+        .set({
+          status: 'paid',
+          paymentProvider: parsed.data.paymentProvider,
+          gatewayRef: ref,
+          paidAt: now,
+        })
+        .where(eq(subscriptionInvoices.id, invoiceId))
+        .returning();
+
+      const periodDays = inv.billingCycle === 'annual' ? 365 : 30;
+      const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.orgId, inv.orgId));
+      if (sub) {
+        const baseMs = Math.max(now.getTime(), new Date(sub.currentPeriodEnd).getTime());
+        await db
+          .update(subscriptions)
+          .set({
+            planId: inv.planId,
+            billingCycle: inv.billingCycle,
+            status: 'active',
+            priceInr: Number(inv.subtotalInr),
+            currentPeriodStart: now,
+            currentPeriodEnd: new Date(baseMs + periodDays * 86400_000),
+            paymentProvider: parsed.data.paymentProvider,
+            lastPaymentRef: ref,
+            autoRenew: inv.planId !== 'free',
+            updatedAt: now,
+          })
+          .where(eq(subscriptions.id, sub.id));
+      }
+
+      res.json({ invoice: updatedInv });
+    } catch (err) {
+      console.error('Mark subscription invoice paid error:', err);
+      res.status(500).json({ error: 'Failed to mark invoice as paid' });
+    }
+  });
+
+  router.post('/admin/saas/run-renewal-check', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
+    const withinDays = typeof req.body?.withinDays === 'number' ? req.body.withinDays : 5;
+    try {
+      const report = await runExpiringSubscriptionCheck({ withinDays });
+      res.json(report);
+    } catch (err) {
+      console.error('Renewal check error:', err);
+      res.status(500).json({ error: 'Failed to run expiring subscription check' });
+    }
+  });
+
+  router.post('/admin/saas/test-email', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      toEmail: z.string().email(),
+      subject: z.string().min(2).max(160).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Enter a valid recipient email address' });
+      return;
+    }
+    try {
+      const safeTo = escapeHtml(parsed.data.toEmail);
+      const log = await sendPlatformEmail({
+        recipientEmail: parsed.data.toEmail.trim(),
+        subject: parsed.data.subject?.trim() || 'VyaparFlow GST — Platform SMTP Verification Email',
+        bodyHtml: `
+          <h2 style="margin: 0 0 10px; color: #0f172a; font-size: 18px;">SMTP Configuration Verified</h2>
+          <p style="margin: 0 0 12px; color: #334155;">
+            This test email confirms that your VyaparFlow GST platform mail settings can deliver welcome emails and subscription renewal invoices to <strong>${safeTo}</strong>.
+          </p>
+          <p style="margin: 0; font-size: 12px; color: #64748b;">
+            Sent at ${escapeHtml(new Date().toISOString())}.
+          </p>
+        `,
+        templateEvent: 'saas_smtp_test',
+      });
+      res.json({ ok: true, log });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send test email' });
+    }
   });
 
   // ---------------- ORGANIZATIONS & SETTINGS ----------------

@@ -1,24 +1,28 @@
 import {
   ArrowRight,
+  ArrowUpRight,
   Building2,
   Check,
   ChevronDown,
+  FileSpreadsheet,
   FileText,
   Lock,
   Mail,
   MessageCircle,
   Printer,
+  QrCode,
   ShieldCheck,
   Smartphone,
+  Sparkles,
+  Store,
   User,
-  X,
+  Zap,
 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   loginWithEmailPassword,
   registerWithEmailPassword,
-  type CommercialRegisterPayload,
 } from '../lib/firebase.ts';
 import { formatINR, validateGSTIN } from '../shared/gst.ts';
 import {
@@ -32,205 +36,85 @@ import type { Organization, Party } from '../types/app.ts';
 import { FreeInvoiceGeneratorModal } from './FreeInvoiceGeneratorModal.tsx';
 import { INVOICE_TEMPLATES, InvoicePreviewSheet, type PreviewDocumentData } from './InvoicePreviewTemplates.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
-import { Button, Input } from './ui/primitives.tsx';
-
-type FeatureSuiteKey = 'billing' | 'einvoice' | 'inventory' | 'payments' | 'import' | 'reports';
-
-const FEATURE_SUITE_TABS: Array<{
-  id: FeatureSuiteKey;
-  label: string;
-  index: string;
-  title: string;
-  description: string;
-  bullets: string[];
-  image: string;
-  imageAlt: string;
-  statLabel: string;
-  statValue: string;
-}> = [
-  {
-    id: 'billing',
-    label: '10-Sec Billing',
-    index: '01.',
-    title: 'Generate GST tax invoices, proformas, and delivery challans in seconds.',
-    description:
-      'Auto-detect CGST, SGST, IGST, or UTGST from buyer GSTIN, attach pre-filled UPI QR codes, and dispatch PDFs straight to customer WhatsApp or Email.',
-    bullets: [
-      '10 switchable A4, A5, Export, and 80mm thermal receipt layouts',
-      '1-click convert from Estimate, Proforma, or Delivery Challan to Tax Invoice',
-      'Round-off adjustments, bill-level discounts, TDS/TCS, and digital signature',
-    ],
-    image: '/src/assets/images/hero_commercial_finance_1797543016008.jpg',
-    imageAlt: 'VyaparFlow GST invoice drafting and tax calculation workspace',
-    statLabel: 'Average invoice creation',
-    statValue: '< 10 sec',
-  },
-  {
-    id: 'einvoice',
-    label: 'e-Invoice & E-Way',
-    index: '02.',
-    title: 'Direct NIC IRP e-Invoicing with IRN QR and instant E-Way Bills.',
-    description:
-      'Validate HSN codes, buyer GSTIN checksums, and transport distance before submitting to the GST IRP portal — avoiding rejected consignments.',
-    bullets: [
-      'One-click IRN, Acknowledgement Number, and signed QR embedded onto PDF',
-      'Automatic E-Way Bill generation with transporter ID & vehicle tracking',
-      'Compliant 24-hour cancellation window and export/SEZ LUT handling',
-    ],
-    image: '/src/assets/images/catalog_servo_controller_1797538944937.jpg',
-    imageAlt: 'Industrial shipment hardware ready for e-Invoice and E-Way dispatch',
-    statLabel: 'Pre-submission validation',
-    statValue: '100% GSTIN & HSN',
-  },
-  {
-    id: 'inventory',
-    label: 'Inventory & POS',
-    index: '03.',
-    title: 'Multi-warehouse stock control paired with barcode-fast counter billing.',
-    description:
-      'Track batch numbers, serial numbers, and reorder levels across depots while running offline-capable retail POS counters with 58mm/80mm thermal print.',
-    bullets: [
-      'Real-time stock-in/out ledger synced automatically with invoices and purchases',
-      'USB/Bluetooth barcode scanning with split Cash, Card, and UPI settlement',
-      'Offline counter queue syncs automatically when shop connectivity returns',
-    ],
-    image: '/src/assets/images/indian_retail_billing_counter_1797577379773.jpg',
-    imageAlt: 'Modern Indian retail billing counter with tablet POS, scanner, and thermal printer',
-    statLabel: 'POS offline resilience',
-    statValue: 'Zero downtime',
-  },
-  {
-    id: 'payments',
-    label: 'Payments & WhatsApp',
-    index: '04.',
-    title: 'Collect faster using PayU India, Zoho Payments, UPI QR, and WhatsApp.',
-    description:
-      'Every shared invoice includes a secure self-service Client Portal view and direct online checkout so buyers settle balances without follow-up calls.',
-    bullets: [
-      'Instant WhatsApp message dispatch with formatted amount & payment link',
-      'Native PayU India and Zoho Payments SDK checkout with live settlement sync',
-      'Automated email reminder cadence before and after invoice due dates',
-    ],
-    image: '/src/assets/images/hero_commercial_finance_1797543016008.jpg',
-    imageAlt: 'Digital payment reconciliation and automated customer reminders',
-    statLabel: 'Online settlement modes',
-    statValue: 'UPI · Cards · NetBanking',
-  },
-  {
-    id: 'import',
-    label: 'Bulk Import & Store',
-    index: '05.',
-    title: 'Onboard catalogs via Excel/CSV and launch your digital B2B storefront.',
-    description:
-      'Migrate existing item lists, party ledgers, and opening balances in minutes, and publish your live catalog URL so buyers place repeat orders 24/7.',
-    bullets: [
-      'Smart CSV/Excel parser for customers, HSN items, and opening stock quantities',
-      'Shareable Online Storefront that converts customer carts into sales orders',
-      'Full organization JSON/CSV backup and multi-branch entity switching',
-    ],
-    image: '/src/assets/images/catalog_barcode_scanner_1797538943841.jpg',
-    imageAlt: 'Catalog digitization with barcode hardware and online storefront sync',
-    statLabel: 'Catalog migration time',
-    statValue: 'Under 5 min',
-  },
-  {
-    id: 'reports',
-    label: 'GSTR-1/3B & Tally',
-    index: '06.',
-    title: 'Portal-ready GSTR-1 JSON, GSTR-3B ITC summaries, and Tally XML exports.',
-    description:
-      'Eliminate month-end CA scramble with real-time B2B/B2C tax tables, HSN summaries, customer aging buckets, P&L statements, and Tally vouchers.',
-    bullets: [
-      'Download clean GSTR-1 JSON/CSV tables grouped by B2B, B2CL, B2CS, and CDNR',
-      'Track Input Tax Credit (ITC) from vendor purchase bills and expenses',
-      'Export formatted Tally XML vouchers and party-wise account statements',
-    ],
-    image: '/src/assets/images/catalog_thermal_printer_1797538943993.jpg',
-    imageAlt: 'Automated accounting summaries and print-ready tax filings',
-    statLabel: 'CA-ready exports',
-    statValue: 'GSTR · P&L · Tally XML',
-  },
-];
-
-const DOCUMENT_TYPES = [
-  { name: 'GST Tax Invoices', code: 'INV', detail: 'B2B, B2C, SEZ, Export LUT & Reverse Charge billing' },
-  { name: 'Proforma & Estimates', code: 'PI / QT', detail: 'Client-approved quotes that convert to tax invoices in 1 click' },
-  { name: 'Delivery Challans', code: 'DC', detail: 'Goods dispatch slips with instant E-Way Bill & invoice conversion' },
-  { name: 'Purchase Orders', code: 'PO', detail: 'Vendor procurement orders linked directly to warehouse stock-in' },
-  { name: 'Credit & Debit Notes', code: 'CN / DN', detail: 'GST-adjusted returns and CDNR entries synced into GSTR-1' },
-  { name: 'Recurring Retainers', code: 'REC', detail: 'Scheduled weekly, monthly, or annual auto-invoicing & emails' },
-];
+import { Button, Input, Modal } from './ui/primitives.tsx';
 
 const COMPARISON_ROWS: Array<{
   feature: string;
+  free: string;
   starter: string;
   growth: string;
   enterprise: string;
 }> = [
-  { feature: 'Monthly GST Invoices', starter: 'Up to 150', growth: 'Up to 1,500', enterprise: 'Unlimited' },
-  { feature: 'Businesses / Entities', starter: '1 Business', growth: 'Up to 3', enterprise: 'Up to 15' },
-  { feature: 'Branch GSTINs & Warehouses', starter: '1 Branch / 1 Depot', growth: '5 Branches / 5 Depots', enterprise: '25 Branches / 25 Depots' },
-  { feature: 'Team Users & Permissions', starter: '2 Users', growth: '10 Users', enterprise: 'Unlimited' },
-  { feature: 'PayU & Zoho Payments SDKs', starter: 'Included', growth: 'Included', enterprise: 'Included + Custom Salt Vault' },
-  { feature: 'NIC IRP e-Invoicing & E-Way Bills', starter: '—', growth: 'Included', enterprise: 'Included' },
-  { feature: 'Offline POS & Thermal Print', starter: '—', growth: 'Included', enterprise: 'Multi-Counter Sync' },
-  { feature: 'Automated SMTP / Resend Emails', starter: 'Manual Send', growth: 'Auto-Reminders', enterprise: 'Auto-Reminders + Custom Domain' },
-  { feature: 'GSTR-1, GSTR-3B & Tally XML', starter: 'JSON & CSV', growth: 'JSON, CSV & Excel', enterprise: 'Full Suite + Tally XML' },
+  { feature: 'Monthly GST Invoices', free: '25 / month', starter: '250 / month', growth: '2,500 / month', enterprise: 'Unlimited' },
+  { feature: 'Businesses / Entities', free: '1 Business', starter: '1 Business', growth: 'Up to 3', enterprise: 'Up to 15' },
+  { feature: 'Team Users & Roles', free: '1 User', starter: '3 Users', growth: '10 Users', enterprise: 'Unlimited' },
+  { feature: 'Bank Details & Direct UPI QR', free: 'Included', starter: 'Included', growth: 'Included', enterprise: 'Included' },
+  { feature: 'GSTR-1 B2B / B2C / HSN Export', free: 'Excel & CSV', starter: 'Excel, CSV & JSON', growth: 'Excel, CSV & JSON', enterprise: 'Full Suite + Tally XML' },
+  { feature: 'Branch GSTINs & Warehouses', free: '1 / 1', starter: '2 / 2', growth: '5 / 5', enterprise: '25 / 25' },
+  { feature: 'e-Invoice (IRN) & E-Way Bills', free: '—', starter: '—', growth: 'Included', enterprise: 'Included' },
+  { feature: 'Automated Customer Email Reminders', free: '—', starter: 'Manual Send', growth: 'Auto-Reminders', enterprise: 'Auto + Priority Support' },
+  { feature: 'Customer Self-Service Portal', free: 'Share Link', starter: 'Included', growth: 'Included + PIN', enterprise: 'Included + Branding' },
 ];
 
 const FAQ_ITEMS = [
   {
-    q: 'How fast can I generate my first GST invoice and UPI QR?',
-    a: 'Under 2 minutes from signup. Enter your business trade name and optional 15-digit GSTIN (auto-verified with state code), add or import an item, and issue an invoice with pre-filled CGST/SGST/IGST math and a live UPI QR code.',
+    q: 'Is the Free Forever plan really ₹0 with no hidden fees?',
+    a: 'Yes. You can start immediately at ₹0 with up to 25 GST invoices every month, direct bank transfer details and UPI QR codes on every bill, PDF sharing, and GSTR-1 Excel/CSV exports — no card required.',
   },
   {
-    q: 'Do my customers get their own login portal to download invoices and pay?',
-    a: 'Yes. Every customer can sign in through the dedicated Client Portal using their registered Email or GSTIN and a PIN you set in Parties, or open a protected direct link to download PDFs, export account statements, and pay via PayU, Zoho Payments, or UPI.',
+    q: 'How do my customers pay my invoices?',
+    a: 'You enter your own Bank Account (Account Number, IFSC, Branch) and UPI ID during account setup. Every invoice automatically displays your bank details and a scannable UPI QR pre-filled with the exact amount, so customers pay straight into your bank account with zero deduction.',
   },
   {
-    q: 'Can I share invoices directly on WhatsApp and Email?',
-    a: 'Yes. Every Tax Invoice, Quote, Proforma, Delivery Challan, and Credit Note supports 1-click WhatsApp dispatch with formatted invoice summaries alongside SMTP or Resend branded emails and open tracking.',
+    q: 'Can I prepare and share GSTR-1 reports with my Chartered Accountant?',
+    a: 'Yes. Open Reports to preview and download cleanly grouped B2B (Table 4), B2C (Table 7), and HSN Summary (Table 12) data in Excel or CSV format, ready for your accountant or GST return filing.',
   },
   {
-    q: 'Does POS billing keep working if shop internet disconnects?',
-    a: 'Yes. The POS Fast Billing counter works offline and queues thermal 58mm/80mm bills locally in your browser, syncing automatically to your cloud ledger as soon as connectivity resumes.',
+    q: 'Who owns my business invoices and customer data?',
+    a: 'You retain 100% ownership of all invoices, customer lists, stock records, and financial reports. Allientic Lab Technologies stores your records securely with encryption and never sells or shares your customer information with third parties.',
   },
   {
-    q: 'How do I file GST returns or send data to my Chartered Accountant?',
-    a: 'Open Reports & GSTR-1/3B to download GSTR-1 JSON/CSV, GSTR-3B Input Tax Credit summaries, customer aging schedules, P&L reports, and Tally XML vouchers in one click.',
+    q: 'Can I upgrade, downgrade, or cancel my plan anytime?',
+    a: 'Yes. Move seamlessly between Free (₹0), Starter (₹199/mo), Growth (₹499/mo), and Enterprise (₹999/mo) whenever your business needs change. Annual billing saves you 2 months every year, and you can switch back to Free anytime.',
+  },
+  {
+    q: 'Does VyaparFlow GST work for retail shops, wholesalers, and service businesses?',
+    a: 'Yes. Service providers can bill retainers and SAC codes with PDF/WhatsApp links, while retail counters and distributors can manage inventory, warehouses, barcodes, quotes, delivery challans, and thermal receipts.',
   },
 ];
 
+type LegalModalKey = 'terms' | 'privacy' | 'refund' | 'contact' | null;
+
 const SAMPLE_ORG: Organization = {
   id: 1,
-  name: 'Vanguard Industrial Supplies',
-  legalName: 'Vanguard Industrial Supplies Pvt Ltd',
-  slug: 'vanguard-industrial',
-  gstin: '29AABCV8421M1Z4',
-  pan: 'AABCV8421M',
+  name: 'Astra Precision Systems',
+  legalName: 'Astra Precision Systems Pvt Ltd',
+  slug: 'astra-precision',
+  gstin: '29AABCA8421M1Z4',
+  pan: 'AABCA8421M',
   stateCode: '29',
-  address: '42 Peenya Industrial Area Phase II',
+  address: '14 Electronic City Phase I',
   city: 'Bengaluru',
-  pincode: '560058',
+  pincode: '560100',
   phone: '+91 80 4128 9000',
-  email: 'billing@vanguardindustrial.in',
-  website: 'vanguardindustrial.in',
-  logoUrl: '/src/assets/images/kaveri_brand_logo_1797538941669.jpg',
+  email: 'billing@astraprecision.in',
+  website: 'astraprecision.in',
+  logoUrl: '',
   brandColor: '#4f46e5',
-  upiVpa: 'vanguard@okicici',
-  upiPayeeName: 'Vanguard Industrial Supplies',
+  upiVpa: 'astraprecision@okicici',
+  upiPayeeName: 'Astra Precision Systems',
   bankDetails: {
-    bankName: 'ICICI Bank Ltd',
-    accountNo: '004205009182',
-    ifsc: 'ICIC0000042',
-    branch: 'Peenya Industrial Branch',
+    bankName: 'HDFC Bank Ltd',
+    accountNo: '50200084912340',
+    ifsc: 'HDFC0000142',
+    branch: 'Electronic City Branch',
   },
   isComposition: false,
   eInvoiceEnabled: true,
   eInvoiceThresholdCr: 5,
   defaultCurrency: 'INR',
-  defaultNotes: 'Thank you for your business. Subject to Bengaluru jurisdiction.',
-  defaultTerms: '100% payment due within 15 days. Interest @18% p.a. beyond due date.',
+  defaultNotes: 'Thank you for your business. Pay directly using the UPI QR or bank details above.',
+  defaultTerms: 'Payment due within 15 days from invoice date.',
   signatureName: 'Authorized Signatory',
   invoiceTemplate: 'indigo-executive',
   reminderConfig: { enabled: true, offsets: [-3, 0, 7], quietHoursStart: 21, quietHoursEnd: 8, maxPerMinute: 30 },
@@ -241,32 +125,34 @@ const SAMPLE_PARTY_INTRA: Party = {
   id: 101,
   orgId: 1,
   kind: 'customer',
-  name: 'Rajesh Kulkarni',
-  companyName: 'Kaveri Precision Tools Pvt Ltd',
-  gstin: '29AABCK7742B1Z9',
-  pan: 'AABCK7742B',
+  name: 'Meera Nair',
+  companyName: 'Orion Retail Labs Pvt Ltd',
+  gstin: '29AABCO7742B1Z9',
+  pan: 'AABCO7742B',
   stateCode: '29',
   gstTreatment: 'regular',
-  billingAddress: 'Plot 18, Bommasandra Industrial Estate, Bengaluru 560099',
-  shippingAddress: 'Plot 18, Bommasandra Industrial Estate, Bengaluru 560099',
-  email: 'accounts@kaveritools.in',
-  phone: '+91 98450 22190',
+  billingAddress: 'Indiranagar 100 Feet Road, Bengaluru 560038',
+  shippingAddress: 'Indiranagar 100 Feet Road, Bengaluru 560038',
+  email: 'accounts@orionretail.in',
+  phone: '+91 98450 11223',
   contacts: [],
   paymentTermsDays: 15,
   openingBalance: 0,
   creditLimit: 500000,
   remindersEnabled: true,
-  portalToken: 'demo-preview',
+  portalToken: 'demo-portal-token',
 };
 
 const SAMPLE_PARTY_INTER: Party = {
   ...SAMPLE_PARTY_INTRA,
-  companyName: 'Deccan Automation Systems LLP',
-  gstin: '27AABCD4418K1Z2',
-  pan: 'AABCD4418K',
+  id: 102,
+  name: 'Rohan Deshmukh',
+  companyName: 'Helios Industrial Pune LLP',
+  gstin: '27AABCH8812K1Z3',
+  pan: 'AABCH8812K',
   stateCode: '27',
-  billingAddress: 'Bhosari MIDC Sector 7, Pune, Maharashtra 411026',
-  shippingAddress: 'Bhosari MIDC Sector 7, Pune, Maharashtra 411026',
+  billingAddress: 'Hinjewadi Phase 2, Pune, Maharashtra 411057',
+  shippingAddress: 'Hinjewadi Phase 2, Pune, Maharashtra 411057',
 };
 
 export const CommercialLandingPage: React.FC<{
@@ -275,55 +161,53 @@ export const CommercialLandingPage: React.FC<{
   onOpenClientPortal?: () => void;
 }> = ({ onOpenSignIn, onOpenSignup, onOpenClientPortal }) => {
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('annual');
-  const [signInOpen, setSignInOpen] = useState(false);
-  const [registerOpen, setRegisterOpen] = useState(false);
-  const [regStep, setRegStep] = useState<1 | 2 | 3>(1);
-
-  // Landing interactive states
   const [heroEmail, setHeroEmail] = useState('');
-  const [heroStudioTab, setHeroStudioTab] = useState<'invoice' | 'einvoice' | 'pos'>('invoice');
-  const [activeFeatureTab, setActiveFeatureTab] = useState<FeatureSuiteKey>('billing');
+  const [freeGeneratorOpen, setFreeGeneratorOpen] = useState(false);
+
+  // Interactive Hero Live GST + UPI QR Simulator
+  const [simAmount, setSimAmount] = useState(12500);
+  const [simGstRate, setSimGstRate] = useState<5 | 12 | 18 | 28>(18);
+  const [simInterState, setSimInterState] = useState(false);
+  const [simUpiId, setSimUpiId] = useState('yourshop@okicici');
+
+  // Interactive Invoice Template Studio
   const [previewTemplateId, setPreviewTemplateId] = useState<string>('indigo-executive');
   const [previewInterState, setPreviewInterState] = useState(false);
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
-  const [freeGeneratorOpen, setFreeGeneratorOpen] = useState(false);
-  const [infoModal, setInfoModal] = useState<'contact' | 'privacy' | 'terms' | null>(null);
+  const [legalModal, setLegalModal] = useState<LegalModalKey>(null);
 
-  // Sign In state
+  // Fallback auth modals (when rendered without external page handlers)
+  const [signInOpen, setSignInOpen] = useState(false);
+  const [registerOpen, setRegisterOpen] = useState(false);
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [regForm, setRegForm] = useState({
+    name: '',
+    email: '',
+    password: '',
+    businessName: '',
+    gstin: '',
+    planId: 'free' as PlanId,
+  });
 
-  // Registration Wizard state
-  const [selectedPlan, setSelectedPlan] = useState<PlanId>('growth');
-  const [regCycle, setRegCycle] = useState<BillingCycle>('annual');
-  const [businessName, setBusinessName] = useState('');
-  const [legalName, setLegalName] = useState('');
-  const [gstin, setGstin] = useState('');
-  const [city, setCity] = useState('Bengaluru');
-  const [upiVpa, setUpiVpa] = useState('');
-  const [includeDemoData, setIncludeDemoData] = useState(false);
-
-  const [fullName, setFullName] = useState('');
-  const [workEmail, setWorkEmail] = useState('');
-  const [phone, setPhone] = useState('');
-  const [password, setPassword] = useState('');
-
-  const gstStatus = useMemo(() => {
-    const trimmed = gstin.trim();
-    if (!trimmed) return null;
-    return validateGSTIN(trimmed);
-  }, [gstin]);
-
-  const activePlanObj = getPlanById(selectedPlan);
-  const activePrice = getPlanPriceInr(selectedPlan, regCycle);
-  const activeFeature = FEATURE_SUITE_TABS.find((t) => t.id === activeFeatureTab) ?? FEATURE_SUITE_TABS[0]!;
+  const simTotals = useMemo(() => {
+    const taxable = Math.max(0, Number(simAmount) || 0);
+    const totalTax = Math.round(taxable * (simGstRate / 100) * 100) / 100;
+    const grandTotal = Math.round((taxable + totalTax) * 100) / 100;
+    const cgst = simInterState ? 0 : Math.round((totalTax / 2) * 100) / 100;
+    const sgst = simInterState ? 0 : Math.round((totalTax - cgst) * 100) / 100;
+    const igst = simInterState ? totalTax : 0;
+    const safeVpa = (simUpiId.trim() || 'merchant@upi').replace(/\s+/g, '');
+    const upiUri = `upi://pay?pa=${encodeURIComponent(safeVpa)}&pn=${encodeURIComponent('VyaparFlow Demo')}&am=${grandTotal.toFixed(2)}&cu=INR&tn=${encodeURIComponent('GST Invoice')}`;
+    return { taxable, totalTax, grandTotal, cgst, sgst, igst, upiUri };
+  }, [simAmount, simGstRate, simInterState, simUpiId]);
 
   const sampleDoc: PreviewDocumentData = useMemo(
     () => ({
-      invoiceNumber: 'VF-26/0142',
-      issueDate: '2026-12-17',
-      dueDate: '2027-01-01',
+      invoiceNumber: 'VF-26/0184',
+      issueDate: '2026-12-21',
+      dueDate: '2027-01-05',
       currency: 'INR',
       placeOfSupplyCode: previewInterState ? '27' : '29',
       supplyType: 'regular',
@@ -332,7 +216,7 @@ export const CommercialLandingPage: React.FC<{
       isComposition: false,
       billDiscountType: 'percent',
       billDiscountValue: 0,
-      shippingCharges: 450,
+      shippingCharges: 0,
       shippingGstRate: 18,
       adjustment: 0,
       tdsRate: 0,
@@ -347,21 +231,21 @@ export const CommercialLandingPage: React.FC<{
       },
       items: [
         {
-          name: 'Industrial Barcode Scanner Pro (2D)',
-          description: 'USB/Bluetooth cordless inventory scanner',
+          name: 'Smart 2D Barcode Scanner',
+          description: 'Cordless retail & warehouse counter scanner',
           hsnSac: '847160',
-          quantity: 4,
+          quantity: 3,
           unit: 'PCS',
-          unitPrice: 4200,
+          unitPrice: 3800,
           gstRate: 18,
         },
         {
-          name: '80mm Auto-Cutter Thermal Printer',
-          description: 'High-speed GST counter printer',
-          hsnSac: '844332',
-          quantity: 2,
-          unit: 'PCS',
-          unitPrice: 7800,
+          name: 'Cloud GST Annual Workspace',
+          description: 'Multi-user invoicing & GSTR-1 export suite',
+          hsnSac: '998314',
+          quantity: 1,
+          unit: 'YR',
+          unitPrice: 4990,
           gstRate: 18,
         },
       ],
@@ -369,17 +253,16 @@ export const CommercialLandingPage: React.FC<{
     [previewInterState, previewTemplateId],
   );
 
-  const openTrialFlow = (planId: PlanId = 'growth', cycle: BillingCycle = billingCycle, prefillEmail?: string) => {
+  const openSignupFlow = (planId: PlanId = 'free', prefill?: string) => {
     if (onOpenSignup) {
-      onOpenSignup(prefillEmail?.trim() || undefined);
+      onOpenSignup(prefill?.trim() || undefined);
       return;
     }
-    setSelectedPlan(planId);
-    setRegCycle(cycle);
-    if (prefillEmail && prefillEmail.trim()) {
-      setWorkEmail(prefillEmail.trim());
-    }
-    setRegStep(1);
+    setRegForm((prev) => ({
+      ...prev,
+      planId,
+      email: prefill?.trim() || prev.email,
+    }));
     setSignInOpen(false);
     setRegisterOpen(true);
   };
@@ -392,17 +275,17 @@ export const CommercialLandingPage: React.FC<{
     setSignInOpen(true);
   };
 
-  const handleHeroQuickStart = (e: React.FormEvent) => {
+  const handleHeroSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    openTrialFlow('growth', billingCycle, heroEmail);
+    openSignupFlow('free', heroEmail);
   };
 
-  const handleSignInSubmit = async (e: React.FormEvent) => {
+  const handleFallbackSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthBusy(true);
     try {
       await loginWithEmailPassword(loginEmail.trim(), loginPassword);
-      toast.success('Signed in to your workspace');
+      toast.success('Signed in');
       setSignInOpen(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Sign in failed');
@@ -411,47 +294,27 @@ export const CommercialLandingPage: React.FC<{
     }
   };
 
-  const handleStep2Next = (e: React.FormEvent) => {
+  const handleFallbackRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (businessName.trim().length < 2) {
-      toast.error('Please enter your Business Trade Name.');
-      return;
-    }
-    if (gstin.trim() && gstStatus && !gstStatus.valid) {
-      toast.error(gstStatus.error || 'Please enter a valid 15-character GSTIN or leave it blank.');
-      return;
-    }
-    setRegStep(3);
-  };
-
-  const handleCompleteEmailRegistration = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (fullName.trim().length < 2) {
-      toast.error('Please enter your full name.');
-      return;
-    }
-    if (password.length < 6) {
-      toast.error('Password must be at least 6 characters.');
-      return;
+    if (regForm.gstin.trim()) {
+      const check = validateGSTIN(regForm.gstin.trim());
+      if (!check.valid) {
+        toast.error(check.error);
+        return;
+      }
     }
     setAuthBusy(true);
     try {
-      const payload: CommercialRegisterPayload = {
-        name: fullName.trim(),
-        email: workEmail.trim(),
-        password,
-        phone: phone.trim() || undefined,
-        businessName: businessName.trim(),
-        legalName: legalName.trim() || `${businessName.trim()} Pvt Ltd`,
-        gstin: gstin.trim() ? gstin.trim().toUpperCase() : '',
-        city: city.trim() || 'Bengaluru',
-        upiVpa: upiVpa.trim() || 'billing@okicici',
-        planId: selectedPlan,
-        billingCycle: regCycle,
-        includeDemoData,
-      };
-      await registerWithEmailPassword(payload);
-      toast.success(`Welcome to VyaparFlow! Your 14-day ${activePlanObj.name} trial is ready.`);
+      await registerWithEmailPassword({
+        name: regForm.name.trim(),
+        email: regForm.email.trim(),
+        password: regForm.password,
+        businessName: regForm.businessName.trim() || `${regForm.name.trim()} Enterprises`,
+        gstin: regForm.gstin.trim() || undefined,
+        planId: regForm.planId,
+        billingCycle,
+      });
+      toast.success('Workspace created! Check your email for your welcome checklist.');
       setRegisterOpen(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Registration failed');
@@ -461,743 +324,484 @@ export const CommercialLandingPage: React.FC<{
   };
 
   return (
-    <div className="min-h-screen bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="min-h-screen bg-[#060913] text-slate-100 selection:bg-indigo-500/40 selection:text-white overflow-x-hidden">
+      {/* Subtle architectural background grid & atmospheric light */}
+      <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden">
+        <div
+          className="absolute inset-0 opacity-[0.04]"
+          style={{
+            backgroundImage:
+              'linear-gradient(to right, #94a3b8 1px, transparent 1px), linear-gradient(to bottom, #94a3b8 1px, transparent 1px)',
+            backgroundSize: '56px 56px',
+          }}
+        />
+        <div className="absolute -top-48 left-1/2 h-[540px] w-[960px] -translate-x-1/2 rounded-full bg-indigo-600/20 blur-[120px]" />
+        <div className="absolute top-[42%] -right-48 h-[420px] w-[520px] rounded-full bg-cyan-500/10 blur-[120px]" />
+      </div>
+
       {/* Strict 3-Zone Top Bar */}
-      <header className="sticky top-0 z-40 border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-slate-800 dark:bg-slate-950/90 print:hidden">
-        <div className="mx-auto flex max-w-[1200px] items-center justify-between gap-8 px-4 sm:px-6 h-16">
-          {/* Zone 1: Crisp Brand Emblem + Wordmark */}
-          <a
-            href="#top"
-            className="flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
-          >
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-xs">
-              <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M4 6h16M4 12h10M4 18h14" />
-              </svg>
+      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#060913]/80 backdrop-blur-xl">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
+          <a href="#top" className="flex items-center gap-2.5 shrink-0 whitespace-nowrap">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 to-cyan-400 text-slate-950 font-display font-bold text-sm">
+              V
+            </div>
+            <span className="font-display text-base font-bold tracking-tight text-white">
+              VyaparFlow <span className="text-indigo-400">GST</span>
             </span>
-            <span>VyaparFlow</span>
           </a>
 
-          {/* Zone 2: 5 Concise Single-Line Nav Links */}
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600 dark:text-slate-300">
-            <a href="#features" className="hover:text-slate-950 hover:underline underline-offset-4 dark:hover:text-white whitespace-nowrap shrink-0">
-              Features
-            </a>
-            <a href="#templates" className="hover:text-slate-950 hover:underline underline-offset-4 dark:hover:text-white whitespace-nowrap shrink-0">
-              Templates
-            </a>
-            <a href="#pricing" className="hover:text-slate-950 hover:underline underline-offset-4 dark:hover:text-white whitespace-nowrap shrink-0">
-              Pricing
-            </a>
+          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-300">
+            <a href="#features" className="hover:text-white transition-colors whitespace-nowrap shrink-0">Features</a>
+            <a href="#studio" className="hover:text-white transition-colors whitespace-nowrap shrink-0">Templates</a>
+            <a href="#pricing" className="hover:text-white transition-colors whitespace-nowrap shrink-0">Pricing</a>
+            <a href="#faq" className="hover:text-white transition-colors whitespace-nowrap shrink-0">FAQ</a>
             {onOpenClientPortal && (
               <button
                 type="button"
                 onClick={onOpenClientPortal}
-                className="hover:text-slate-950 hover:underline underline-offset-4 dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                className="hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Client Portal
               </button>
             )}
-            <button
-              type="button"
-              onClick={openSignInFlow}
-              className="hover:text-slate-950 hover:underline underline-offset-4 dark:hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Sign In
-            </button>
           </nav>
 
-          {/* Zone 3: 1 Primary CTA */}
-          <div className="flex items-center gap-3 shrink-0">
-            {onOpenClientPortal && (
-              <button
-                type="button"
-                onClick={onOpenClientPortal}
-                className="md:hidden text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap"
-              >
-                Client Portal
-              </button>
-            )}
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={openSignInFlow}
-              className="md:hidden text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap"
+              className="px-3 py-1.5 text-sm font-medium text-slate-200 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Sign In
             </button>
-            <Button size="md" onClick={() => openTrialFlow('growth', billingCycle)} className="whitespace-nowrap shrink-0 shadow-sm">
-              <span>Get Started Free</span>
-              <ArrowRight className="h-4 w-4" />
-            </Button>
+            <button
+              type="button"
+              onClick={() => openSignupFlow('free')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span>Start Free</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
       </header>
 
-      {/* Hero Split: Atmospheric Canvas + Obsidian Product Studio */}
-      <section
-        id="top"
-        className="relative overflow-hidden bg-gradient-to-b from-indigo-50/75 via-slate-50/50 to-white dark:from-indigo-950/35 dark:via-slate-950 dark:to-slate-950 pt-10 pb-14 lg:pt-16 lg:pb-20 print:hidden"
-      >
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 opacity-[0.32] dark:opacity-[0.14]"
-          style={{
-            backgroundImage:
-              'linear-gradient(to right, rgba(99,102,241,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(99,102,241,0.12) 1px, transparent 1px)',
-            backgroundSize: '48px 48px',
-          }}
-        />
-        <div className="relative mx-auto max-w-[1200px] px-4 sm:px-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
-            <div className="lg:col-span-6 flex flex-col justify-center">
-              <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                GST Billing, Inventory &amp; Payments for Indian Businesses
-              </p>
-              <h1
-                className="mt-3 font-display font-bold tracking-tight text-slate-950 dark:text-white leading-[1.06] text-balance"
-                style={{ fontSize: 'clamp(2.35rem, 4.1vw, 3.65rem)' }}
-              >
-                Create GST invoices in under 10 seconds.
+      <main id="top" className="relative z-10">
+        {/* HERO SECTION */}
+        <section className="mx-auto max-w-7xl px-4 pt-14 pb-16 sm:px-6 lg:px-8 lg:pt-20 lg:pb-24">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
+            {/* Left Copy Column */}
+            <div className="lg:col-span-6 space-y-6">
+              <div className="text-xs font-semibold uppercase tracking-[0.18em] text-cyan-300">
+                Free Forever Plan · GST Billing · Direct UPI QR
+              </div>
+              <h1 className="font-display text-4xl sm:text-5xl lg:text-[54px] font-bold leading-[1.06] tracking-tight text-white text-balance">
+                Precision GST invoicing built for the future of Indian trade.
               </h1>
-              <p className="mt-4 text-base sm:text-[17px] text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
-                Generate GST &amp; non-GST invoices, e-Invoices, e-Way Bills, and delivery challans. Share bills on WhatsApp or Email, track warehouse stock, and collect instantly via PayU, Zoho Payments, or UPI QR.
+              <p className="max-w-xl text-base sm:text-lg leading-relaxed text-slate-300">
+                Create compliant tax invoices in seconds, embed instant UPI QR codes linked directly to your bank account, and export GSTR-1 B2B, B2C &amp; HSN Excel workbooks with one click.
               </p>
 
-              {/* Quick Start Capture Bar */}
-              <form onSubmit={handleHeroQuickStart} className="mt-7 flex flex-col sm:flex-row gap-2.5 max-w-lg">
-                <div className="relative flex-1">
-                  <Mail className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-slate-400" />
-                  <Input
-                    type="email"
-                    value={heroEmail}
-                    onChange={(e) => setHeroEmail(e.target.value)}
-                    placeholder="Enter your work email"
-                    className="h-11 pl-10 bg-white shadow-xs dark:bg-slate-900"
-                  />
-                </div>
-                <Button type="submit" size="lg" className="h-11 px-5 whitespace-nowrap shrink-0 shadow-sm">
-                  <span>Start Free Trial</span>
+              <form onSubmit={handleHeroSubmit} className="flex flex-col sm:flex-row gap-3 max-w-lg pt-1">
+                <input
+                  type="email"
+                  value={heroEmail}
+                  onChange={(e) => setHeroEmail(e.target.value)}
+                  placeholder="Enter your work email"
+                  className="h-12 flex-1 rounded-xl border border-white/15 bg-white/5 px-4 text-sm text-white placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                />
+                <button
+                  type="submit"
+                  className="h-12 inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-500 to-cyan-500 px-6 text-sm font-semibold text-slate-950 hover:from-indigo-400 hover:to-cyan-400 transition-all whitespace-nowrap cursor-pointer"
+                >
+                  <span>Create Free Account</span>
                   <ArrowRight className="h-4 w-4" />
-                </Button>
+                </button>
               </form>
 
-              <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600 dark:text-slate-400">
-                <span>14-day full access trial</span>
-                <span aria-hidden="true">·</span>
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Check className="h-3.5 w-3.5 text-cyan-400" />
+                  ₹0 Free Forever (25 invoices/mo)
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Check className="h-3.5 w-3.5 text-cyan-400" />
+                  Paid plans start at ₹199/mo
+                </span>
                 <button
                   type="button"
                   onClick={() => setFreeGeneratorOpen(true)}
-                  className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                  className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 underline underline-offset-4 cursor-pointer"
                 >
-                  Free Invoice Generator (No Login)
+                  <FileText className="h-3.5 w-3.5" />
+                  Try Instant Invoice Maker
                 </button>
-                <span aria-hidden="true">·</span>
-                <a href="#templates" className="font-semibold text-slate-700 hover:text-indigo-600 dark:text-slate-300">
-                  Preview 10 Formats
-                </a>
-                {onOpenClientPortal && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      onClick={onOpenClientPortal}
-                      className="font-semibold text-slate-800 hover:text-indigo-600 dark:text-slate-200 cursor-pointer"
-                    >
-                      Customer Sign-In
-                    </button>
-                  </>
-                )}
               </div>
             </div>
 
-            {/* Interactive Obsidian Product Preview Studio */}
-            <div className="lg:col-span-6 flex">
-              <div className="w-full rounded-2xl border border-slate-800 bg-slate-950 shadow-[0_24px_60px_-15px_rgba(15,23,42,0.3)] overflow-hidden flex flex-col justify-between">
-                <div>
-                  {/* Dark Studio Top Bar */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/90 px-4 py-3 border-b border-slate-800">
-                    <div className="inline-flex items-center gap-1 rounded-lg bg-slate-950/90 p-1 border border-slate-800">
-                      {(
-                        [
-                          { id: 'invoice', label: 'Tax Invoice' },
-                          { id: 'einvoice', label: 'e-Invoice & E-Way' },
-                          { id: 'pos', label: '80mm POS Bill' },
-                        ] as const
-                      ).map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setHeroStudioTab(tab.id)}
-                          className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                            heroStudioTab === tab.id
-                              ? 'bg-indigo-600 text-white shadow-xs'
-                              : 'text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
+            {/* Right Interactive Glass GST + UPI QR Simulator */}
+            <div className="lg:col-span-6">
+              <div className="relative rounded-2xl border border-white/15 bg-[#0c1222]/85 p-5 sm:p-6 shadow-2xl shadow-indigo-950/50 backdrop-blur-xl">
+                <div className="absolute -inset-px -z-10 rounded-2xl bg-gradient-to-br from-indigo-500/30 via-transparent to-cyan-400/20 blur-sm" />
+                <div className="flex items-center justify-between border-b border-white/10 pb-3.5 mb-5">
+                  <div>
+                    <div className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                      <Zap className="h-4 w-4 text-cyan-400" />
+                      <span>Interactive GST &amp; UPI QR Simulator</span>
                     </div>
-                    <span className="text-[11px] font-mono text-slate-400">Interactive Studio</span>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Adjust values to preview instant tax split and live scannable payment QR.
+                    </p>
                   </div>
-
-                  <div className="p-4 sm:p-5">
-                    {/* Tab 1: GST Tax Invoice + UPI QR */}
-                    {heroStudioTab === 'invoice' && (
-                      <div className="rounded-xl border border-slate-200 bg-white p-5 text-slate-900 shadow-lg">
-                        <div className="flex items-start justify-between gap-4 pb-3 border-b border-slate-100">
-                          <div>
-                            <div className="font-display text-sm font-bold text-slate-900">
-                              Vanguard Industrial Supplies
-                            </div>
-                            <div className="text-[11px] font-mono text-slate-500">
-                              GSTIN: 29AABCV8421M1Z4 · Bengaluru
-                            </div>
-                          </div>
-                          <div className="text-right">
-                            <div className="font-mono text-xs font-bold text-indigo-600">
-                              #VF-26/0142
-                            </div>
-                            <div className="text-[11px] text-slate-500">Due 01 Jan 2027</div>
-                          </div>
-                        </div>
-
-                        <div className="mt-3 space-y-2 text-xs tabular-nums">
-                          <div className="flex justify-between text-slate-500 pb-1 border-b border-slate-100">
-                            <span>Item / HSN</span>
-                            <span>Taxable + 18% GST</span>
-                          </div>
-                          <div className="flex justify-between">
-                            <span className="text-slate-800">
-                              Barcode Scanner Pro x 4 <span className="text-slate-400 font-mono">847160</span>
-                            </span>
-                            <span className="font-mono font-semibold text-slate-900">₹19,824.00</span>
-                          </div>
-                          <div className="flex justify-between">
-                            <span className="text-slate-800">
-                              80mm Thermal Printer x 2 <span className="text-slate-400 font-mono">844332</span>
-                            </span>
-                            <span className="font-mono font-semibold text-slate-900">₹18,408.00</span>
-                          </div>
-                        </div>
-
-                        <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between gap-4">
-                          <div className="flex items-center gap-3">
-                            <div className="rounded-lg border border-slate-200 bg-white p-1 shrink-0">
-                              <QrCodeCanvas
-                                value="upi://pay?pa=vanguard@okicici&pn=Vanguard&am=38232&cu=INR"
-                                size={60}
-                                alt="UPI Payment QR"
-                              />
-                            </div>
-                            <div>
-                              <div className="text-[11px] font-semibold text-slate-900">
-                                Scan &amp; Pay via UPI
-                              </div>
-                              <div className="text-[11px] text-slate-500">
-                                PayU, Zoho &amp; WhatsApp Link Ready
-                              </div>
-                            </div>
-                          </div>
-                          <div className="text-right tabular-nums">
-                            <div className="text-[11px] text-slate-500">CGST 9% + SGST 9%</div>
-                            <div className="font-display text-xl font-bold text-slate-900">
-                              ₹38,232.00
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Tab 2: e-Invoice IRN & E-Way Bill */}
-                    {heroStudioTab === 'einvoice' && (
-                      <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3.5 text-slate-900 shadow-lg">
-                        <div className="flex items-center justify-between">
-                          <span className="font-display text-sm font-bold text-slate-900">
-                            NIC IRP e-Invoice Verified
-                          </span>
-                          <span className="text-xs font-semibold text-emerald-700">
-                            IRN Active
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-2 gap-3 text-xs tabular-nums">
-                          <div>
-                            <div className="text-slate-500">Acknowledge No.</div>
-                            <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                              1126492018475
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-slate-500">E-Way Bill No.</div>
-                            <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                              5412 0987 3211
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-slate-500">Transporter / Vehicle</div>
-                            <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                              KA-01-MN-4821 · 120 km
-                            </div>
-                          </div>
-                          <div>
-                            <div className="text-slate-500">Signed IRN Hash</div>
-                            <div className="font-mono text-slate-600 mt-0.5 truncate">
-                              9f84b2c1a0e4471892cd0f...
-                            </div>
-                          </div>
-                        </div>
-                        <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-                          <span>Auto-pushed to GSTR-1 Table 4A/6B</span>
-                          <span className="font-mono font-semibold text-indigo-600">Signed QR Attached</span>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Tab 3: 80mm POS Retail Receipt */}
-                    {heroStudioTab === 'pos' && (
-                      <div className="rounded-xl border border-slate-200 bg-white p-5 font-mono text-xs space-y-2.5 text-slate-900 max-w-sm mx-auto shadow-lg">
-                        <div className="text-center border-b border-dashed border-slate-300 pb-2">
-                          <div className="font-bold text-sm text-slate-900">
-                            KAVERI RETAIL MART
-                          </div>
-                          <div className="text-[11px] text-slate-500">
-                            Counter #01 · 80mm Thermal Tax Bill
-                          </div>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>SKU-104 Wireless Mouse x 2</span>
-                          <span>₹1,580.00</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>SKU-209 Thermal Paper Pack x 3</span>
-                          <span>₹1,260.00</span>
-                        </div>
-                        <div className="border-t border-dashed border-slate-300 pt-2 flex justify-between font-bold text-slate-900">
-                          <span>TOTAL (Incl. 18% GST)</span>
-                          <span>₹2,840.00</span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 flex justify-between pt-1">
-                          <span>Settled: UPI ₹1,840 + Cash ₹1,000</span>
-                          <span className="text-emerald-700 font-semibold">Synced</span>
-                        </div>
-                      </div>
-                    )}
+                  <div className="hidden sm:flex items-center rounded-lg border border-white/10 bg-white/5 p-0.5 text-[11px] font-medium">
+                    <button
+                      type="button"
+                      onClick={() => setSimInterState(false)}
+                      className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${!simInterState ? 'bg-indigo-500 text-white' : 'text-slate-400 hover:text-white'}`}
+                    >
+                      Intra-State
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimInterState(true)}
+                      className={`px-2.5 py-1 rounded-md cursor-pointer transition-colors ${simInterState ? 'bg-indigo-500 text-white' : 'text-slate-400 hover:text-white'}`}
+                    >
+                      Inter-State
+                    </button>
                   </div>
                 </div>
 
-                <div className="bg-slate-900/80 px-5 py-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-                  <span>Supports B2B, B2C, SEZ, Export &amp; Retail POS</span>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-5 items-center">
+                  <div className="sm:col-span-7 space-y-4">
+                    <div>
+                      <div className="flex items-center justify-between text-xs mb-1.5">
+                        <span className="text-slate-300">Taxable Invoice Value</span>
+                        <span className="font-mono font-semibold text-white tabular-nums">{formatINR(simTotals.taxable)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={500}
+                        max={250000}
+                        step={500}
+                        value={simAmount}
+                        onChange={(e) => setSimAmount(Number(e.target.value))}
+                        className="w-full accent-indigo-400 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-[11px] text-slate-400 block mb-1">GST Slab</label>
+                        <div className="grid grid-cols-4 gap-1">
+                          {([5, 12, 18, 28] as const).map((rate) => (
+                            <button
+                              key={rate}
+                              type="button"
+                              onClick={() => setSimGstRate(rate)}
+                              className={`rounded-md py-1.5 text-xs font-mono font-semibold cursor-pointer border transition-colors ${
+                                simGstRate === rate
+                                  ? 'border-cyan-400 bg-cyan-400/15 text-cyan-200'
+                                  : 'border-white/10 bg-white/5 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {rate}%
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="text-[11px] text-slate-400 block mb-1">Your UPI ID</label>
+                        <input
+                          type="text"
+                          value={simUpiId}
+                          onChange={(e) => setSimUpiId(e.target.value)}
+                          placeholder="name@okicici"
+                          className="w-full h-[34px] rounded-md border border-white/10 bg-white/5 px-2.5 text-xs font-mono text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5 space-y-1.5 text-xs tabular-nums">
+                      {simInterState ? (
+                        <div className="flex justify-between text-slate-300">
+                          <span>IGST ({simGstRate}%)</span>
+                          <span className="font-mono">{formatINR(simTotals.igst)}</span>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex justify-between text-slate-300">
+                            <span>CGST ({simGstRate / 2}%)</span>
+                            <span className="font-mono">{formatINR(simTotals.cgst)}</span>
+                          </div>
+                          <div className="flex justify-between text-slate-300">
+                            <span>SGST ({simGstRate / 2}%)</span>
+                            <span className="font-mono">{formatINR(simTotals.sgst)}</span>
+                          </div>
+                        </>
+                      )}
+                      <div className="flex justify-between border-t border-white/10 pt-2 text-sm font-bold text-white">
+                        <span>Total Receivable</span>
+                        <span className="font-mono text-cyan-300">{formatINR(simTotals.grandTotal)}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live UPI QR Preview */}
+                  <div className="sm:col-span-5 flex flex-col items-center justify-center rounded-xl border border-white/10 bg-white p-4 text-slate-900">
+                    <QrCodeCanvas value={simTotals.upiUri} size={136} />
+                    <div className="mt-2.5 text-center">
+                      <div className="text-[11px] font-bold text-slate-900">Scan to Pay via UPI</div>
+                      <div className="font-mono text-[10px] text-slate-500 truncate max-w-[140px]">{simUpiId || 'merchant@upi'}</div>
+                      <div className="mt-1 font-mono text-xs font-bold text-indigo-600 tabular-nums">
+                        {formatINR(simTotals.grandTotal)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Wide Cinematic Showcase Banner */}
+          <div className="mt-14 relative overflow-hidden rounded-2xl border border-white/10 bg-[#0a0f1d]">
+            <img
+              src="/src/assets/images/hero_futuristic_fintech_1797847392414.jpg"
+              alt="VyaparFlow GST futuristic financial ledger interface"
+              className="h-56 sm:h-72 lg:h-80 w-full object-cover object-center opacity-85"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#060913] via-[#060913]/30 to-transparent" />
+            <div className="absolute bottom-0 inset-x-0 grid grid-cols-2 md:grid-cols-4 gap-4 p-5 sm:p-7">
+              {[
+                { label: 'Free Forever Entry', value: '₹0 / month' },
+                { label: 'Paid Plans From', value: '₹199 / month' },
+                { label: 'GSTR-1 Export Formats', value: 'Excel · CSV · JSON' },
+                { label: 'Direct Customer Collection', value: 'Bank + UPI QR' },
+              ].map((m) => (
+                <div key={m.label} className="tabular-nums">
+                  <div className="font-display text-lg sm:text-xl font-bold text-white">{m.value}</div>
+                  <div className="text-xs text-slate-300">{m.label}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        {/* ASYMMETRIC BENTO CAPABILITIES */}
+        <section id="features" className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8 lg:py-24">
+          <div className="max-w-2xl mb-12">
+            <div className="text-xs font-semibold uppercase tracking-[0.18em] text-indigo-400">
+              Allientic Lab Technologies Platform
+            </div>
+            <h2 className="mt-2 font-display text-3xl sm:text-4xl font-bold text-white tracking-tight text-balance">
+              Everything your business needs — explained simply.
+            </h2>
+            <p className="mt-3 text-sm sm:text-base text-slate-300 leading-relaxed">
+              VyaparFlow GST brings billing, direct payments, stock control, customer follow-ups, and GST tax reporting into one fast, easy-to-use workspace.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
+            {/* Large Left Feature with Terminal Visual */}
+            <div className="md:col-span-7 overflow-hidden rounded-2xl border border-white/10 bg-[#0b1020] flex flex-col">
+              <div className="p-6 sm:p-8 flex-1">
+                <QrCode className="h-6 w-6 text-cyan-400 mb-4" />
+                <h3 className="font-display text-xl sm:text-2xl font-bold text-white">
+                  Direct Bank &amp; UPI QR Collection
+                </h3>
+                <p className="mt-2 text-sm text-slate-300 leading-relaxed max-w-lg">
+                  Enter your bank account details and UPI ID once when you set up your business. Every tax invoice, WhatsApp link, and customer portal page displays a scannable QR code pre-filled with the exact bill amount — money settles directly into your bank account with zero commission.
+                </p>
+              </div>
+              <div className="relative h-56 sm:h-64 w-full overflow-hidden border-t border-white/10">
+                <img
+                  src="/src/assets/images/bento_upi_terminal_1797847392945.jpg"
+                  alt="Digital UPI QR invoice payment terminal"
+                  className="h-full w-full object-cover object-center opacity-90"
+                />
+                <div className="absolute inset-0 bg-gradient-to-r from-[#060913]/60 via-transparent to-transparent" />
+              </div>
+            </div>
+
+            {/* Right Stacked Bento Tiles */}
+            <div className="md:col-span-5 grid grid-cols-1 gap-5">
+              <div className="rounded-2xl border border-white/10 bg-[#0b1020] p-6">
+                <FileSpreadsheet className="h-6 w-6 text-indigo-400 mb-4" />
+                <h3 className="font-display text-lg font-bold text-white">
+                  GSTR-1 Ready Excel &amp; CSV Reports
+                </h3>
+                <p className="mt-2 text-sm text-slate-300 leading-relaxed">
+                  Automatically groups your sales into B2B (Table 4), B2C (Table 7), and HSN Summary (Table 12). Download clean spreadsheets anytime and send them straight to your Chartered Accountant.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-white/10 bg-[#0b1020] p-6">
+                <Mail className="h-6 w-6 text-cyan-400 mb-4" />
+                <h3 className="font-display text-lg font-bold text-white">
+                  Welcome Emails &amp; Automatic Reminders
+                </h3>
+                <p className="mt-2 text-sm text-slate-300 leading-relaxed">
+                  Keep every customer informed automatically with professional welcome notes, branded invoice PDFs, polite due-date reminders, and clear renewal notices.
+                </p>
+              </div>
+            </div>
+
+            {/* Bottom 3-Column Bento Row */}
+            {[
+              {
+                icon: Store,
+                title: 'Retail Counter & Stock Control',
+                body: 'Track items, HSN codes, purchase bills, and warehouse quantities in real time. Bill customers fast with barcode scanning and 58mm/80mm thermal receipt printing.',
+              },
+              {
+                icon: MessageCircle,
+                title: 'WhatsApp Sharing & Client Portal',
+                body: 'Send invoice summaries and payment links on WhatsApp in one tap. Give regular clients their own portal to view statements and download past bills anytime.',
+              },
+              {
+                icon: ShieldCheck,
+                title: 'e-Invoicing, Quotes & Multi-Branch',
+                body: 'Create estimates, proforma invoices, delivery challans, and credit notes that convert into GST tax invoices in one click — with e-Invoice and E-Way Bill support as you grow.',
+              },
+            ].map((item) => {
+              const Icon = item.icon;
+              return (
+                <div key={item.title} className="md:col-span-4 rounded-2xl border border-white/10 bg-[#0b1020] p-6">
+                  <Icon className="h-5 w-5 text-indigo-400 mb-3.5" />
+                  <h3 className="font-display text-base font-bold text-white">{item.title}</h3>
+                  <p className="mt-2 text-sm text-slate-300 leading-relaxed">{item.body}</p>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 3-Step Getting Started Strip */}
+          <div className="mt-12 grid grid-cols-1 md:grid-cols-3 gap-5 rounded-2xl border border-white/10 bg-[#080d1a] p-6 sm:p-8">
+            {[
+              {
+                step: '01',
+                title: 'Create Your Free Account',
+                desc: 'Sign up in under a minute with your business name and optional GSTIN. No card needed to start.',
+              },
+              {
+                step: '02',
+                title: 'Add Bank Details & UPI QR',
+                desc: 'Enter your preferred bank account and UPI ID once so every bill automatically displays direct payment options.',
+              },
+              {
+                step: '03',
+                title: 'Bill, Share & Export Returns',
+                desc: 'Issue professional GST invoices, collect payments straight to your bank, and download tax-ready Excel reports.',
+              },
+            ].map((s) => (
+              <div key={s.step} className="space-y-1.5">
+                <div className="font-mono text-xs font-semibold text-cyan-400">{s.step}</div>
+                <div className="font-display text-base font-bold text-white">{s.title}</div>
+                <p className="text-sm text-slate-400 leading-relaxed">{s.desc}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* INTERACTIVE INVOICE STUDIO */}
+        <section id="studio" className="border-y border-white/10 bg-[#080d1a] py-16 lg:py-24">
+          <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+            <div className="flex flex-wrap items-end justify-between gap-6 mb-10">
+              <div className="max-w-xl">
+                <div className="text-xs font-semibold uppercase tracking-[0.18em] text-cyan-400">
+                  Interactive Invoice Studio
+                </div>
+                <h2 className="mt-2 font-display text-3xl sm:text-4xl font-bold text-white tracking-tight">
+                  Switch templates &amp; tax modes live.
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg border border-white/10 bg-white/5 p-1 text-xs">
                   <button
                     type="button"
-                    onClick={() => openTrialFlow('growth', billingCycle)}
-                    className="font-semibold text-indigo-400 hover:text-indigo-300 hover:underline cursor-pointer"
+                    onClick={() => setPreviewInterState(false)}
+                    className={`rounded-md px-3 py-1.5 font-medium cursor-pointer ${!previewInterState ? 'bg-indigo-500 text-white' : 'text-slate-300 hover:text-white'}`}
                   >
-                    Create your first invoice →
+                    Intra-State (CGST/SGST)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewInterState(true)}
+                    className={`rounded-md px-3 py-1.5 font-medium cursor-pointer ${previewInterState ? 'bg-indigo-500 text-white' : 'text-slate-300 hover:text-white'}`}
+                  >
+                    Inter-State (IGST)
                   </button>
                 </div>
               </div>
             </div>
-          </div>
-        </div>
-      </section>
 
-      {/* High-Contrast Obsidian Proof Strip */}
-      <section className="border-y border-slate-800 bg-slate-950 text-white py-9 print:hidden">
-        <div className="mx-auto max-w-[1200px] px-4 sm:px-6 grid grid-cols-2 lg:grid-cols-4 gap-6 lg:gap-0 lg:divide-x lg:divide-slate-800 tabular-nums">
-          <div className="lg:pr-8">
-            <div className="font-display text-3xl font-bold tracking-tight text-white">
-              <span className="text-indigo-400">&lt;</span> 10 sec
-            </div>
-            <div className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-              Average GST invoice &amp; UPI QR generation time
-            </div>
-          </div>
-          <div className="lg:px-8">
-            <div className="font-display text-3xl font-bold tracking-tight text-white">10 Formats</div>
-            <div className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-              A4, A5, Export HSN, and 80mm thermal POS prints
-            </div>
-          </div>
-          <div className="lg:px-8">
-            <div className="font-display text-3xl font-bold tracking-tight text-white">18 Modules</div>
-            <div className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-              Billing, e-Way, POS, Storefront, Inventory &amp; GSTR
-            </div>
-          </div>
-          <div className="lg:pl-8">
-            <div className="font-display text-3xl font-bold tracking-tight text-emerald-400">256-Bit SSL</div>
-            <div className="mt-1.5 text-xs text-slate-400 leading-relaxed">
-              Encrypted cloud ledger with role permissions &amp; audit logs
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Interactive Product Suite Tabs */}
-      <section id="features" className="bg-slate-50/70 py-16 lg:py-24 dark:bg-slate-900/40 print:hidden">
-        <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
-          <div className="max-w-2xl">
-            <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-              Complete Business Operating Suite
-            </p>
-            <h2 className="mt-2 font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-              Every GST billing, stock, and collection workflow connected.
-            </h2>
-          </div>
-
-          {/* Interactive Module Selector */}
-          <div className="mt-8 flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-1.5 dark:border-slate-800 dark:bg-slate-900">
-            {FEATURE_SUITE_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveFeatureTab(tab.id)}
-                className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  activeFeatureTab === tab.id
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Active Tab Detail */}
-          <div className="mt-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 dark:border-slate-800 dark:bg-slate-900">
-            <div className="lg:col-span-6 flex flex-col justify-between">
-              <div>
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
-                    {activeFeature.index} {activeFeature.label}
-                  </span>
-                  <span className="font-mono text-slate-500">
-                    {activeFeature.statLabel}: <strong className="text-slate-900 dark:text-white">{activeFeature.statValue}</strong>
-                  </span>
-                </div>
-                <h3 className="mt-4 font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-                  {activeFeature.title}
-                </h3>
-                <p className="mt-3 text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {activeFeature.description}
-                </p>
-
-                <ul className="mt-6 space-y-3 border-t border-slate-100 pt-5 dark:border-slate-800">
-                  {activeFeature.bullets.map((bullet) => (
-                    <li key={bullet} className="flex items-start gap-2.5 text-sm text-slate-700 dark:text-slate-200">
-                      <Check className="h-4 w-4 text-indigo-600 shrink-0 mt-0.5" />
-                      <span>{bullet}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-
-              <div className="mt-8 flex flex-wrap items-center gap-4">
-                <Button size="lg" onClick={() => openTrialFlow('growth', billingCycle)}>
-                  <span>Try {activeFeature.label} Free</span>
-                  <ArrowRight className="h-4 w-4" />
-                </Button>
-                {activeFeature.id === 'payments' && onOpenClientPortal && (
-                  <Button type="button" variant="outline" size="lg" onClick={onOpenClientPortal}>
-                    <span>Open Client Login Portal</span>
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            <div className="lg:col-span-6 flex">
-              <div className="w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-800">
-                <img
-                  src={activeFeature.image}
-                  alt={activeFeature.imageAlt}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full min-h-[260px] lg:min-h-[340px] object-cover"
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Live Interactive Print Format & Invoice Template Gallery */}
-      <section
-        id="templates"
-        className={`py-16 lg:py-24 bg-white dark:bg-slate-950 ${freeGeneratorOpen ? 'print:hidden' : 'print:py-0'}`}
-      >
-        <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
-          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 print:hidden">
-            <div className="max-w-2xl">
-              <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                Interactive Invoice Studio · 10 Templates
-              </p>
-              <h2 className="mt-2 font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white">
-                Switch GST templates and tax modes live.
-              </h2>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-                Inspect how your company logo, HSN table, bank coordinates, IRN details, and UPI QR render across A4, A5, and 80mm thermal prints.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3 self-start">
-              {/* Supply Type Toggle */}
-              <div className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-50 p-1 dark:border-slate-800 dark:bg-slate-900">
-                <button
-                  type="button"
-                  onClick={() => setPreviewInterState(false)}
-                  className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    !previewInterState
-                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
-                  }`}
-                >
-                  Intra-State (CGST + SGST)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewInterState(true)}
-                  className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    previewInterState
-                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
-                  }`}
-                >
-                  Inter-State (IGST 18%)
-                </button>
-              </div>
-              <Button type="button" variant="outline" size="md" onClick={() => setFreeGeneratorOpen(true)}>
-                <span>Try Free Generator</span>
-              </Button>
-              <Button type="button" variant="outline" size="md" onClick={() => window.print()}>
-                <Printer className="h-4 w-4" />
-                <span>Print Sample</span>
-              </Button>
-            </div>
-          </div>
-
-          <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-            {/* Template Switcher Rail */}
-            <div className="lg:col-span-4 space-y-2 print:hidden">
-              <div className="max-h-[540px] overflow-y-auto space-y-2 pr-1">
-                {INVOICE_TEMPLATES.map((tpl, idx) => {
-                  const selected = previewTemplateId === tpl.id;
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+              <div className="lg:col-span-4 space-y-2">
+                {INVOICE_TEMPLATES.slice(0, 6).map((tpl) => {
+                  const active = previewTemplateId === tpl.id;
                   return (
                     <button
                       key={tpl.id}
                       type="button"
                       onClick={() => setPreviewTemplateId(tpl.id)}
-                      className={`w-full rounded-xl border p-3.5 text-left transition-all cursor-pointer ${
-                        selected
-                          ? 'border-indigo-600 bg-indigo-50/70 ring-1 ring-indigo-600/20 shadow-xs dark:border-indigo-500 dark:bg-indigo-950/35'
-                          : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900'
+                      className={`w-full text-left rounded-xl border p-3.5 transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                        active
+                          ? 'border-indigo-400 bg-indigo-500/15 text-white'
+                          : 'border-white/10 bg-white/[0.02] text-slate-300 hover:border-white/25 hover:text-white'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                          {String(idx + 1).padStart(2, '0')}. {tpl.name}
-                        </span>
-                        {selected && (
-                          <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">Active</span>
-                        )}
+                      <div>
+                        <div className="font-display text-sm font-semibold">{tpl.name}</div>
+                        <div className="text-xs text-slate-400 mt-0.5">Print &amp; PDF ready GST layout</div>
                       </div>
-                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        {tpl.id === 'indigo-executive' && 'Clean corporate header with brand accent bar & UPI QR.'}
-                        {tpl.id === 'classic-gst' && 'Traditional high-contrast double-ruled Indian ledger format.'}
-                        {tpl.id === 'modern-minimal' && 'Airy service & SaaS layout with crisp whitespace.'}
-                        {tpl.id === 'compact-retail' && 'Half-page A5 & retail counter print saving paper.'}
-                        {tpl.id === 'detailed-export' && 'Complete HSN tax breakup & IRN audit metadata.'}
-                        {tpl.id === 'emerald-ledger' && 'Crisp emerald commercial accent for B2B wholesale billing.'}
-                        {tpl.id === 'obsidian-pro' && 'Bold dark obsidian header band with executive contrast.'}
-                        {tpl.id === 'saffron-retail' && 'Warm saffron trader layout tuned for distribution bills.'}
-                        {tpl.id === 'corporate-bordered' && 'Full double-bordered audit layout with HSN summary table.'}
-                        {tpl.id === 'thermal-80mm' && 'Authentic 80mm retail POS thermal receipt with UPI QR.'}
-                      </p>
+                      <ArrowUpRight className={`h-4 w-4 shrink-0 ${active ? 'text-cyan-300' : 'text-slate-500'}`} />
                     </button>
                   );
                 })}
-              </div>
-
-              <div className="pt-2">
-                <Button size="lg" className="w-full shadow-sm" onClick={() => openTrialFlow('growth', billingCycle)}>
-                  <span>Customize With Your Logo &amp; GSTIN</span>
-                  <ArrowRight className="h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-
-            {/* Live Rendered Invoice Sheet */}
-            <div className="lg:col-span-8 rounded-2xl border border-slate-200 bg-slate-100/90 p-3 sm:p-6 dark:border-slate-800 dark:bg-slate-900 shadow-inner print:border-0 print:bg-white print:p-0 print:shadow-none">
-              <InvoicePreviewSheet
-                org={SAMPLE_ORG}
-                party={previewInterState ? SAMPLE_PARTY_INTER : SAMPLE_PARTY_INTRA}
-                doc={sampleDoc}
-              />
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Business Documents + Obsidian Multi-Device & Client Portal Showcase */}
-      <section className="border-t border-slate-200 bg-slate-50/70 py-16 lg:py-24 dark:border-slate-800 dark:bg-slate-900/40 print:hidden">
-        <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-            {/* Left: Complete Document Matrix */}
-            <div className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 dark:border-slate-800 dark:bg-slate-900 shadow-xs">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                    All Sales &amp; Purchase Documents
-                  </p>
-                  <h3 className="mt-1 font-display text-2xl font-bold text-slate-900 dark:text-white">
-                    One ledger from quotation to GST filing.
-                  </h3>
-                </div>
-                <FileText className="h-5 w-5 text-indigo-600 shrink-0" />
-              </div>
-
-              <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {DOCUMENT_TYPES.map((doc) => (
-                  <button
-                    key={doc.name}
-                    type="button"
-                    onClick={() => openTrialFlow('growth', billingCycle)}
-                    className="rounded-xl border border-slate-200 bg-slate-50/40 p-4 text-left hover:border-indigo-500 hover:bg-indigo-50/30 transition-colors cursor-pointer dark:border-slate-800 dark:bg-slate-950/50 dark:hover:border-indigo-500"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                        {doc.name}
-                      </span>
-                      <span className="font-mono text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
-                        {doc.code}
-                      </span>
-                    </div>
-                    <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                      {doc.detail}
-                    </p>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Right: High-Contrast Obsidian Client Portal & Mobile PWA Card */}
-            <div className="lg:col-span-5 rounded-2xl border border-slate-800 bg-slate-950 text-white p-6 sm:p-8 flex flex-col justify-between shadow-xl">
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-indigo-400">
-                  Web, Mobile PWA &amp; Client Portal
-                </p>
-                <h3 className="mt-1 font-display text-2xl font-bold text-white">
-                  Bill from your desk, shop counter, or phone.
-                </h3>
-                <p className="mt-2.5 text-sm text-slate-300 leading-relaxed">
-                  Install VyaparFlow on desktop or mobile as an offline-ready workspace, and give buyers their own authenticated self-service portal.
-                </p>
-
-                <div className="mt-6 space-y-3.5 border-t border-slate-800 pt-5 text-xs">
-                  <div className="flex items-start gap-3">
-                    <Smartphone className="h-4 w-4 text-indigo-400 shrink-0 mt-0.5" />
-                    <div>
-                      <strong className="text-white">Installable Mobile &amp; Desktop App</strong>
-                      <div className="text-slate-400 mt-0.5">Live multi-branch cloud sync with keyboard shortcuts (Cmd+K).</div>
-                    </div>
-                  </div>
-                  <div className="flex items-start gap-3">
-                    <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
-                    <div>
-                      <strong className="text-white">Authenticated Customer Self-Service Portal</strong>
-                      <div className="text-slate-400 mt-0.5">Clients sign in with Email or GSTIN + PIN to view PDFs, statements &amp; pay.</div>
-                    </div>
-                  </div>
-                  <div className="flex items-start gap-3">
-                    <MessageCircle className="h-4 w-4 text-indigo-400 shrink-0 mt-0.5" />
-                    <div>
-                      <strong className="text-white">WhatsApp, SMTP &amp; Resend Dispatch</strong>
-                      <div className="text-slate-400 mt-0.5">Send invoices and payment links on WhatsApp or custom domain email.</div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-7 flex flex-wrap gap-3">
-                {onOpenClientPortal && (
+                <div className="pt-3">
                   <button
                     type="button"
-                    onClick={onOpenClientPortal}
-                    className="flex-1 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                    onClick={() => setFreeGeneratorOpen(true)}
+                    className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/5 text-sm font-semibold text-white hover:bg-white/10 transition-colors cursor-pointer"
                   >
-                    Open Client Portal
+                    <Printer className="h-4 w-4 text-cyan-300" />
+                    <span>Open Full Free PDF Generator</span>
                   </button>
-                )}
-                <Button size="lg" onClick={() => openTrialFlow('growth', billingCycle)} className="flex-1 whitespace-nowrap">
-                  <span>Start Free Trial</span>
-                  <ArrowRight className="h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-          </div>
-
-          {/* Attributable Social Proof Adjacent to Capabilities */}
-          <div className="mt-8 grid grid-cols-1 md:grid-cols-2 gap-6">
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 flex flex-col sm:flex-row gap-5 items-start shadow-xs">
-              <img
-                src="/src/assets/images/indian_smb_founder_portrait_1797577381595.jpg"
-                alt="Rajesh Kulkarni — Kaveri Industrial Distributors"
-                referrerPolicy="no-referrer"
-                className="h-16 w-16 rounded-xl object-cover shrink-0 border border-slate-200 dark:border-slate-700"
-              />
-              <div>
-                <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                  &ldquo;Moving 3 Bengaluru warehouses onto VyaparFlow cut our monthly GSTR-1 preparation from two days of spreadsheet matching down to 15 minutes. Sharing PayU payment links directly inside the invoice email reduced average overdue collection by 11 days.&rdquo;
-                </p>
-                <div className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                  <strong className="text-slate-900 dark:text-white">Rajesh Kulkarni</strong> · Managing Director, Kaveri Industrial Distributors (Bengaluru)
                 </div>
               </div>
-            </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 flex flex-col sm:flex-row gap-5 items-start shadow-xs">
-              <img
-                src="/src/assets/images/founder_profile_avatar_1797538943788.jpg"
-                alt="Meera Nair — Malabar Retail & Mart"
-                referrerPolicy="no-referrer"
-                className="h-16 w-16 rounded-xl object-cover shrink-0 border border-slate-200 dark:border-slate-700"
-              />
-              <div>
-                <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                  &ldquo;Our retail counters print 80mm thermal GST receipts even when internet drops mid-rush, and barcode stock updates automatically across 4,200 SKUs. Wholesale buyers log into the Client Portal themselves to download statements.&rdquo;
-                </p>
-                <div className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                  <strong className="text-slate-900 dark:text-white">Meera Nair</strong> · Founder, Malabar Retail &amp; Mart (Kochi)
+              <div className="lg:col-span-8 rounded-2xl border border-white/15 bg-slate-100 p-2 sm:p-4 overflow-x-auto shadow-2xl">
+                <div className="min-w-[600px]">
+                  <InvoicePreviewSheet
+                    org={SAMPLE_ORG}
+                    party={previewInterState ? SAMPLE_PARTY_INTER : SAMPLE_PARTY_INTRA}
+                    doc={sampleDoc}
+                  />
                 </div>
               </div>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      {/* Commercial Pricing Section */}
-      <section id="pricing" className="border-t border-slate-200 bg-white py-16 lg:py-24 dark:border-slate-800 dark:bg-slate-950 print:hidden">
-        <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
-          <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                Commercial Plans
-              </p>
-              <h2 className="mt-2 font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white">
-                Transparent INR pricing for every stage.
-              </h2>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-                Every plan begins with a 14-day full-feature free trial. Prices exclude 18% GST.
-              </p>
+        {/* PRICING: FREE FOREVER + AFFORDABLE PLANS */}
+        <section id="pricing" className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8 lg:py-24">
+          <div className="flex flex-col items-center text-center max-w-2xl mx-auto mb-12">
+            <div className="text-xs font-semibold uppercase tracking-[0.18em] text-indigo-400">
+              Honest, Affordable Pricing
             </div>
+            <h2 className="mt-2 font-display text-3xl sm:text-4xl font-bold text-white tracking-tight text-balance">
+              Start free forever. Upgrade only when you scale.
+            </h2>
+            <p className="mt-3 text-sm text-slate-300">
+              Transparent Indian SaaS pricing built for kirana shops, freelancers, distributors, and growing GST enterprises.
+            </p>
 
-            {/* Billing Cycle Switch */}
-            <div className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-800 self-start">
+            <div className="mt-6 inline-flex rounded-xl border border-white/15 bg-white/5 p-1">
               <button
                 type="button"
                 onClick={() => setBillingCycle('monthly')}
-                className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  billingCycle === 'monthly'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                className={`rounded-lg px-4 py-2 text-xs font-semibold cursor-pointer transition-colors ${
+                  billingCycle === 'monthly' ? 'bg-indigo-500 text-white' : 'text-slate-300 hover:text-white'
                 }`}
               >
                 Monthly
@@ -1205,679 +809,487 @@ export const CommercialLandingPage: React.FC<{
               <button
                 type="button"
                 onClick={() => setBillingCycle('annual')}
-                className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  billingCycle === 'annual'
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                className={`rounded-lg px-4 py-2 text-xs font-semibold cursor-pointer transition-colors ${
+                  billingCycle === 'annual' ? 'bg-indigo-500 text-white' : 'text-slate-300 hover:text-white'
                 }`}
               >
-                Annual (Save 20%)
+                Annual (2 Months Free)
               </button>
             </div>
           </div>
 
-          {/* Pricing Cards */}
-          <div className="mt-10 grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-5">
             {SUBSCRIPTION_PLANS.map((plan) => {
+              const isFree = plan.id === 'free';
               const displayMonthly = billingCycle === 'annual' ? plan.annualMonthlyPriceInr : plan.monthlyPriceInr;
               return (
                 <div
                   key={plan.id}
-                  className={`flex flex-col justify-between rounded-2xl border p-7 transition-shadow ${
+                  className={`rounded-2xl border p-6 flex flex-col justify-between transition-transform hover:-translate-y-0.5 ${
                     plan.recommended
-                      ? 'border-2 border-indigo-600 bg-gradient-to-b from-indigo-50/50 via-white to-white shadow-xl dark:from-indigo-950/35 dark:via-slate-900 dark:to-slate-900 dark:border-indigo-500'
-                      : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
+                      ? 'border-indigo-400 bg-gradient-to-b from-indigo-500/15 to-[#0b1020] shadow-lg shadow-indigo-950/60'
+                      : 'border-white/10 bg-[#0b1020]'
                   }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-2">
-                      <h3 className="font-display text-xl font-bold text-slate-900 dark:text-white">{plan.name}</h3>
+                      <h3 className="font-display text-lg font-bold text-white">{plan.name}</h3>
                       {plan.recommended && (
-                        <span className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
-                          Most Popular
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300">
+                          Best Value
                         </span>
                       )}
                     </div>
-                    <p className="mt-1 text-xs font-medium text-slate-500 dark:text-slate-400">
-                      {plan.targetAudience}
-                    </p>
+                    <p className="mt-1 text-xs text-slate-400 min-h-[32px]">{plan.targetAudience}</p>
 
-                    <div className="mt-6 flex items-baseline gap-1.5 tabular-nums">
-                      <span className="font-display text-4xl font-bold tracking-tight text-slate-900 dark:text-white">
-                        {formatINR(displayMonthly).replace(/\.00$/, '')}
+                    <div className="mt-5 flex items-baseline gap-1 tabular-nums">
+                      <span className="font-display text-4xl font-bold text-white">
+                        {isFree ? '₹0' : formatINR(displayMonthly).replace(/\.00$/, '')}
                       </span>
-                      <span className="text-xs text-slate-500">/ month</span>
+                      <span className="text-xs text-slate-400">{isFree ? '/ forever' : '/ mo'}</span>
                     </div>
-                    <div className="mt-1 text-xs text-slate-500 tabular-nums">
-                      {billingCycle === 'annual'
-                        ? `Billed ${formatINR(plan.annualTotalInr).replace(/\.00$/, '')} annually`
-                        : 'Billed monthly · switch to annual anytime'}
+                    <div className="mt-1 text-[11px] text-slate-400 tabular-nums">
+                      {isFree
+                        ? 'No credit card required'
+                        : billingCycle === 'annual'
+                          ? `Billed ${formatINR(plan.annualTotalInr).replace(/\.00$/, '')}/year + 18% GST`
+                          : 'Billed monthly + 18% GST'}
                     </div>
 
-                    <p className="mt-4 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                      {plan.tagline}
-                    </p>
-
-                    <ul className="mt-6 space-y-2.5 border-t border-slate-100 pt-5 dark:border-slate-800">
-                      {plan.capabilities.map((cap) => (
-                        <li key={cap} className="flex items-start gap-2.5 text-sm text-slate-700 dark:text-slate-200">
-                          <Check className="h-4 w-4 text-indigo-600 shrink-0 mt-0.5" />
-                          <span>{cap}</span>
+                    <ul className="mt-5 space-y-2.5 border-t border-white/10 pt-5">
+                      {plan.capabilities.map((c) => (
+                        <li key={c} className="flex items-start gap-2 text-xs text-slate-200">
+                          <Check className="h-3.5 w-3.5 text-cyan-400 shrink-0 mt-0.5" />
+                          <span>{c}</span>
                         </li>
                       ))}
                     </ul>
                   </div>
 
-                  <div className="mt-8">
-                    <Button
-                      variant={plan.recommended ? 'primary' : 'outline'}
-                      className="w-full"
-                      size="lg"
-                      onClick={() => openTrialFlow(plan.id, billingCycle)}
-                    >
-                      <span>Start {plan.trialDays}-Day Free Trial</span>
-                      <ArrowRight className="h-4 w-4" />
-                    </Button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openSignupFlow(plan.id)}
+                    className={`mt-7 w-full h-11 rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                      plan.recommended
+                        ? 'bg-indigo-500 text-white hover:bg-indigo-400'
+                        : isFree
+                          ? 'bg-white text-slate-950 hover:bg-slate-200'
+                          : 'border border-white/15 bg-white/5 text-white hover:bg-white/10'
+                    }`}
+                  >
+                    <span>{isFree ? 'Start Free Forever' : `Start ${plan.name} Trial`}</span>
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               );
             })}
           </div>
 
-          {/* Plan Comparison Matrix */}
-          <div className="mt-14 overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-            <div className="border-b border-slate-200 px-6 py-4 dark:border-slate-800">
-              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Compare Plan Quotas &amp; Capabilities
-              </h3>
+          {/* 4-Plan Comparison Matrix */}
+          <div className="mt-14 overflow-hidden rounded-2xl border border-white/10 bg-[#0b1020]">
+            <div className="px-6 py-4 border-b border-white/10 font-display text-sm font-bold text-white">
+              Plan Feature Comparison
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm tabular-nums">
+              <table className="w-full text-left text-xs tabular-nums">
                 <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-600 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-300">
-                    <th className="px-6 py-3.5">Capability</th>
-                    <th className="px-6 py-3.5">Starter (₹499/mo)</th>
-                    <th className="px-6 py-3.5 text-indigo-600 dark:text-indigo-400">Growth (₹1,499/mo)</th>
-                    <th className="px-6 py-3.5">Enterprise (₹3,999/mo)</th>
+                  <tr className="border-b border-white/10 text-slate-400">
+                    <th className="px-5 py-3.5 font-medium">Capability</th>
+                    <th className="px-4 py-3.5 font-semibold text-white">Free (₹0)</th>
+                    <th className="px-4 py-3.5 font-semibold text-white">Starter (₹199)</th>
+                    <th className="px-4 py-3.5 font-semibold text-cyan-300">Growth (₹499)</th>
+                    <th className="px-4 py-3.5 font-semibold text-white">Enterprise (₹999)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {COMPARISON_ROWS.map((r) => (
-                    <tr key={r.feature} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
-                      <td className="px-6 py-3 font-medium text-slate-800 dark:text-slate-200">{r.feature}</td>
-                      <td className="px-6 py-3 text-slate-600 dark:text-slate-300">{r.starter}</td>
-                      <td className="px-6 py-3 font-medium text-slate-900 dark:text-white">{r.growth}</td>
-                      <td className="px-6 py-3 text-slate-600 dark:text-slate-300">{r.enterprise}</td>
+                <tbody className="divide-y divide-white/5">
+                  {COMPARISON_ROWS.map((row) => (
+                    <tr key={row.feature} className="hover:bg-white/[0.02]">
+                      <td className="px-5 py-3 font-medium text-slate-200 whitespace-nowrap">{row.feature}</td>
+                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">{row.free}</td>
+                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">{row.starter}</td>
+                      <td className="px-4 py-3 text-cyan-200 font-medium whitespace-nowrap">{row.growth}</td>
+                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">{row.enterprise}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      {/* Practical FAQ + Final Conversion Strip */}
-      <section className="border-t border-slate-200 bg-slate-50/70 py-16 lg:py-20 dark:border-slate-800 dark:bg-slate-900/40 print:hidden">
-        <div className="mx-auto max-w-[1200px] px-4 sm:px-6 grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
-          <div className="lg:col-span-5">
-            <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-              Common Questions
-            </p>
-            <h2 className="mt-2 font-display text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
-              Everything Indian finance teams ask before switching.
-            </h2>
-            <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              Need help migrating Tally ledgers or configuring PayU, Zoho Payments, or NIC IRP keys? Every trial includes guided Admin Portal setup.
-            </p>
-            <div className="mt-6">
-              <Button size="lg" onClick={() => openTrialFlow('growth', billingCycle)}>
-                <span>Create Your Business Account</span>
-                <ArrowRight className="h-4 w-4" />
-              </Button>
-            </div>
+        {/* FAQ ACCORDION */}
+        <section id="faq" className="mx-auto max-w-4xl px-4 py-16 sm:px-6 lg:px-8">
+          <div className="text-center mb-10">
+            <div className="text-xs font-semibold uppercase tracking-[0.18em] text-indigo-400">Questions</div>
+            <h2 className="mt-2 font-display text-3xl font-bold text-white tracking-tight">Frequently Asked Questions</h2>
           </div>
-
-          <div className="lg:col-span-7 divide-y divide-slate-200 rounded-2xl border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+          <div className="divide-y divide-white/10 rounded-2xl border border-white/10 bg-[#0b1020]">
             {FAQ_ITEMS.map((item, idx) => {
-              const isOpen = openFaqIdx === idx;
+              const open = openFaqIdx === idx;
               return (
-                <div key={item.q} className="px-5 sm:px-6 py-4">
+                <div key={item.q}>
                   <button
                     type="button"
-                    onClick={() => setOpenFaqIdx(isOpen ? null : idx)}
-                    className="flex w-full items-center justify-between gap-4 text-left cursor-pointer"
+                    onClick={() => setOpenFaqIdx(open ? null : idx)}
+                    className="w-full flex items-center justify-between gap-4 px-6 py-4 text-left cursor-pointer hover:bg-white/[0.02]"
                   >
-                    <span className="font-display text-sm sm:text-base font-semibold text-slate-900 dark:text-white">
-                      {item.q}
-                    </span>
-                    <ChevronDown
-                      className={`h-4 w-4 text-slate-400 shrink-0 transition-transform ${
-                        isOpen ? 'rotate-180 text-indigo-600' : ''
-                      }`}
-                    />
+                    <span className="font-display text-sm font-semibold text-white">{item.q}</span>
+                    <ChevronDown className={`h-4 w-4 text-slate-400 shrink-0 transition-transform ${open ? 'rotate-180 text-cyan-300' : ''}`} />
                   </button>
-                  {isOpen && (
-                    <p className="mt-2.5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                      {item.a}
-                    </p>
+                  {open && (
+                    <div className="px-6 pb-5 text-sm leading-relaxed text-slate-300">{item.a}</div>
                   )}
                 </div>
               );
             })}
           </div>
-        </div>
-      </section>
+        </section>
 
-      {/* Quiet Footer */}
-      <footer className="border-t border-slate-200 bg-white py-10 dark:border-slate-800 dark:bg-slate-950 print:hidden">
-        <div className="mx-auto flex max-w-[1200px] flex-col sm:flex-row items-start sm:items-center justify-between gap-4 px-4 sm:px-6 text-xs text-slate-500 dark:text-slate-400">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-display font-bold text-slate-900 dark:text-white">VyaparFlow GST</span>
-            <span aria-hidden="true">·</span>
-            <span>Commercial GST Billing, Inventory &amp; Payments Platform for India</span>
-          </div>
-          <div className="flex flex-wrap items-center gap-5">
-            <a href="#features" className="hover:text-slate-900 dark:hover:text-white">Features</a>
-            <a href="#templates" className="hover:text-slate-900 dark:hover:text-white">Templates</a>
-            <button type="button" onClick={() => setFreeGeneratorOpen(true)} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
-              Free Generator
-            </button>
-            <a href="#pricing" className="hover:text-slate-900 dark:hover:text-white">Pricing</a>
-            {onOpenClientPortal && (
-              <button type="button" onClick={onOpenClientPortal} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
-                Client Portal
+        {/* CLOSING CTA */}
+        <section className="mx-auto max-w-7xl px-4 pb-20 pt-8 sm:px-6 lg:px-8">
+          <div className="relative overflow-hidden rounded-3xl border border-indigo-400/30 bg-gradient-to-br from-indigo-950/90 via-[#0d1428] to-cyan-950/60 p-8 sm:p-14 text-center">
+            <Sparkles className="h-7 w-7 text-cyan-300 mx-auto mb-4" />
+            <h2 className="font-display text-3xl sm:text-4xl font-bold text-white tracking-tight text-balance max-w-2xl mx-auto">
+              Launch your GST billing workspace in under 60 seconds.
+            </h2>
+            <p className="mt-3 text-sm sm:text-base text-slate-300 max-w-xl mx-auto">
+              Start on the ₹0 Free Forever plan with instant UPI QR invoicing, automated welcome emails, and GSTR-1 exports.
+            </p>
+            <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => openSignupFlow('free')}
+                className="h-12 inline-flex items-center gap-2 rounded-xl bg-white px-7 text-sm font-semibold text-slate-950 hover:bg-slate-200 transition-colors cursor-pointer"
+              >
+                <span>Create Free Account</span>
+                <ArrowRight className="h-4 w-4" />
               </button>
-            )}
-            <button type="button" onClick={() => setInfoModal('contact')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
-              Contact
-            </button>
-            <button type="button" onClick={() => setInfoModal('privacy')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
-              Privacy
-            </button>
-            <button type="button" onClick={() => setInfoModal('terms')} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
-              Terms
-            </button>
-            <button type="button" onClick={openSignInFlow} className="hover:text-slate-900 dark:hover:text-white cursor-pointer">
-              Sign In
-            </button>
+              <button
+                type="button"
+                onClick={openSignInFlow}
+                className="h-12 inline-flex items-center gap-2 rounded-xl border border-white/20 bg-white/5 px-7 text-sm font-semibold text-white hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <Lock className="h-4 w-4" />
+                <span>Sign In to Workspace</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      {/* FOOTER */}
+      <footer className="relative z-10 border-t border-white/10 bg-[#050811] py-12">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 space-y-8">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-8">
+            <div className="md:col-span-5 space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-500 to-cyan-400 text-slate-950 font-display font-bold text-xs">
+                  V
+                </div>
+                <span className="font-display text-sm font-bold text-white">VyaparFlow GST</span>
+              </div>
+              <p className="text-xs leading-relaxed text-slate-400 max-w-sm">
+                A cloud GST invoicing, direct UPI QR collection, inventory, and tax-reporting platform built and operated by <strong className="text-slate-200">Allientic Lab Technologies</strong> for Indian businesses.
+              </p>
+              <div className="text-xs text-slate-400">
+                Support: <a href="mailto:support@allienticlab.in" className="text-indigo-300 hover:underline">support@allienticlab.in</a>
+              </div>
+            </div>
+
+            <div className="md:col-span-3 space-y-2.5 text-xs">
+              <div className="font-display font-semibold text-white">Product</div>
+              <div className="flex flex-col gap-2 text-slate-400">
+                <a href="#features" className="hover:text-white transition-colors">Features Overview</a>
+                <a href="#studio" className="hover:text-white transition-colors">Invoice Templates</a>
+                <a href="#pricing" className="hover:text-white transition-colors">Plans &amp; Pricing</a>
+                <a href="#faq" className="hover:text-white transition-colors">FAQ</a>
+              </div>
+            </div>
+
+            <div className="md:col-span-4 space-y-2.5 text-xs">
+              <div className="font-display font-semibold text-white">Allientic Lab Technologies · Legal</div>
+              <div className="flex flex-col items-start gap-2 text-slate-400">
+                <button type="button" onClick={() => setLegalModal('terms')} className="hover:text-white transition-colors cursor-pointer">
+                  Terms of Service &amp; Conditions
+                </button>
+                <button type="button" onClick={() => setLegalModal('privacy')} className="hover:text-white transition-colors cursor-pointer">
+                  Privacy Policy
+                </button>
+                <button type="button" onClick={() => setLegalModal('refund')} className="hover:text-white transition-colors cursor-pointer">
+                  Refund &amp; Cancellation Policy
+                </button>
+                <button type="button" onClick={() => setLegalModal('contact')} className="hover:text-white transition-colors cursor-pointer">
+                  About &amp; Contact Us
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-4 border-t border-white/10 pt-6 text-xs text-slate-500">
+            <div>© {new Date().getFullYear()} Allientic Lab Technologies. All rights reserved.</div>
+            <div className="flex flex-wrap items-center gap-5 text-slate-400">
+              <span className="inline-flex items-center gap-1">
+                <Smartphone className="h-3.5 w-3.5" />
+                Direct UPI QR
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <Building2 className="h-3.5 w-3.5" />
+                Multi-GSTIN Ready
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <User className="h-3.5 w-3.5" />
+                Client Portal
+              </span>
+            </div>
           </div>
         </div>
       </footer>
 
-      {/* EXISTING CUSTOMER SIGN IN MODAL */}
-      {signInOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                  Sign in to VyaparFlow
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">Access your commercial billing workspace</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSignInOpen(false)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSignInSubmit} className="mt-5 space-y-3.5">
-              <div>
-                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Work Email ID</label>
-                <div className="relative mt-1">
-                  <Mail className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                  <Input
-                    type="email"
-                    required
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="accounts@yourcompany.in"
-                    className="pl-9"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Password</label>
-                <div className="relative mt-1">
-                  <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                  <Input
-                    type="password"
-                    required
-                    value={loginPassword}
-                    onChange={(e) => setLoginPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    className="pl-9"
-                  />
-                </div>
-              </div>
-
-              <Button type="submit" size="lg" className="w-full" disabled={authBusy}>
-                {authBusy ? 'Signing In...' : 'Sign In with Email & Password'}
-              </Button>
-            </form>
-
-            <p className="mt-4 text-center text-xs text-slate-500">
-              New to VyaparFlow?{' '}
-              <button
-                type="button"
-                onClick={() => openTrialFlow('growth', billingCycle)}
-                className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
-              >
-                Start a 14-day free trial
-              </button>
+      {/* Legal & Company Info Modals (Allientic Lab Technologies) */}
+      <Modal
+        open={Boolean(legalModal)}
+        onOpenChange={(o) => !o && setLegalModal(null)}
+        title={
+          legalModal === 'terms'
+            ? 'Terms of Service & Conditions'
+            : legalModal === 'privacy'
+              ? 'Privacy Policy'
+              : legalModal === 'refund'
+                ? 'Refund & Cancellation Policy'
+                : 'Allientic Lab Technologies — About & Contact'
+        }
+        description="Effective Date: December 2026 · Operated by Allientic Lab Technologies"
+        maxWidth="max-w-2xl"
+      >
+        {legalModal === 'terms' && (
+          <div className="space-y-4 text-xs sm:text-sm leading-relaxed text-slate-600 dark:text-slate-300 max-h-[65vh] overflow-y-auto pr-1">
+            <p>
+              Welcome to <strong>VyaparFlow GST</strong>, a software product owned and operated by <strong>Allientic Lab Technologies</strong>. By creating an account or using this service, you agree to the following Terms of Service and Conditions.
             </p>
-            {onOpenClientPortal && (
-              <p className="mt-2 border-t border-slate-100 pt-3 text-center text-xs text-slate-500 dark:border-slate-800">
-                Paying an invoice from a supplier?{' '}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSignInOpen(false);
-                    onOpenClientPortal();
-                  }}
-                  className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
-                >
-                  Open Client Portal
-                </button>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">1. Account Registration &amp; Security</h4>
+              <p className="mt-1">
+                You agree to provide accurate business and contact information when registering and to keep your login password confidential. You are responsible for all activity carried out under your account and any team members you invite.
               </p>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 3-STEP COMMERCIAL REGISTRATION & ONBOARDING FLOW */}
-      {registerOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto">
-          <div className="my-8 w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-6 sm:p-7 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                  Step {regStep} of 3 · 14-Day Commercial Trial
-                </p>
-                <h3 className="mt-1 font-display text-xl font-bold text-slate-900 dark:text-white">
-                  {regStep === 1 && 'Confirm Plan & Billing Cycle'}
-                  {regStep === 2 && 'Business Profile & GSTIN'}
-                  {regStep === 3 && 'Create Administrator Login'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setRegisterOpen(false)}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                aria-label="Close registration"
-              >
-                <X className="h-4 w-4" />
-              </button>
             </div>
-
-            {/* Step Progress Track */}
-            <div className="mt-4 grid grid-cols-3 gap-2">
-              {[
-                { num: 1, label: '1. Plan' },
-                { num: 2, label: '2. Business' },
-                { num: 3, label: '3. Account' },
-              ].map((s) => (
-                <div
-                  key={s.num}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold border ${
-                    regStep === s.num
-                      ? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300'
-                      : regStep > s.num
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
-                        : 'border-slate-200 text-slate-400 dark:border-slate-800'
-                  }`}
-                >
-                  {s.label}
-                </div>
-              ))}
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">2. Free Forever &amp; Paid Subscription Plans</h4>
+              <p className="mt-1">
+                VyaparFlow GST offers a ₹0 Free Forever plan subject to monthly usage limits and optional paid plans (Starter, Growth, Enterprise) billed monthly or annually plus applicable GST (18%). Allientic Lab Technologies may send renewal invoices and reminders before a paid cycle expires.
+              </p>
             </div>
-
-            {/* STEP 1: PLAN & CYCLE */}
-            {regStep === 1 && (
-              <div className="mt-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-500">Billing Cycle</span>
-                  <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
-                    <button
-                      type="button"
-                      onClick={() => setRegCycle('monthly')}
-                      className={`rounded-md px-3 py-1 text-xs font-semibold cursor-pointer ${
-                        regCycle === 'monthly' ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white' : 'text-slate-500'
-                      }`}
-                    >
-                      Monthly
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRegCycle('annual')}
-                      className={`rounded-md px-3 py-1 text-xs font-semibold cursor-pointer ${
-                        regCycle === 'annual' ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white' : 'text-slate-500'
-                      }`}
-                    >
-                      Annual (-20%)
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-2.5">
-                  {SUBSCRIPTION_PLANS.map((plan) => {
-                    const mPrice = regCycle === 'annual' ? plan.annualMonthlyPriceInr : plan.monthlyPriceInr;
-                    const active = selectedPlan === plan.id;
-                    return (
-                      <button
-                        key={plan.id}
-                        type="button"
-                        onClick={() => setSelectedPlan(plan.id)}
-                        className={`w-full rounded-xl border p-4 text-left transition-colors cursor-pointer ${
-                          active
-                            ? 'border-indigo-600 bg-indigo-50/40 dark:bg-indigo-950/30 dark:border-indigo-500'
-                            : 'border-slate-200 hover:border-slate-300 dark:border-slate-800'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-3">
-                          <div>
-                            <div className="font-display text-sm font-bold text-slate-900 dark:text-white">
-                              {plan.name}
-                            </div>
-                            <div className="text-xs text-slate-500 mt-0.5">{plan.targetAudience}</div>
-                          </div>
-                          <div className="text-right tabular-nums">
-                            <div className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                              {formatINR(mPrice).replace(/\.00$/, '')}/mo
-                            </div>
-                            <div className="text-[11px] text-slate-500">14 days free</div>
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="rounded-xl bg-slate-50 p-3.5 text-xs text-slate-600 dark:bg-slate-800/70 dark:text-slate-300 flex items-center justify-between tabular-nums">
-                  <span>Due today for 14-day trial:</span>
-                  <strong className="text-slate-900 dark:text-white">₹0 (then {formatINR(activePrice).replace(/\.00$/, '')}/{regCycle === 'annual' ? 'yr' : 'mo'})</strong>
-                </div>
-
-                <div className="flex items-center justify-between pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRegisterOpen(false);
-                      setSignInOpen(true);
-                    }}
-                    className="text-xs font-medium text-slate-500 hover:text-indigo-600 cursor-pointer"
-                  >
-                    Already registered? Sign in
-                  </button>
-                  <Button size="lg" onClick={() => setRegStep(2)}>
-                    <span>Continue to Business Details</span>
-                    <ArrowRight className="h-4 w-4" />
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {/* STEP 2: BUSINESS & GSTIN */}
-            {regStep === 2 && (
-              <form onSubmit={handleStep2Next} className="mt-5 space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div>
-                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                      Business Trade Name *
-                    </label>
-                    <div className="relative mt-1">
-                      <Building2 className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                      <Input
-                        required
-                        value={businessName}
-                        onChange={(e) => setBusinessName(e.target.value)}
-                        placeholder="e.g. Apex Industrial Supplies"
-                        className="pl-9"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                      Legal Entity Name
-                    </label>
-                    <Input
-                      value={legalName}
-                      onChange={(e) => setLegalName(e.target.value)}
-                      placeholder="Optional Pvt Ltd / LLP name"
-                      className="mt-1"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                    15-Character GSTIN (optional — leave blank if unregistered)
-                  </label>
-                  <Input
-                    maxLength={15}
-                    value={gstin}
-                    onChange={(e) => setGstin(e.target.value.toUpperCase())}
-                    placeholder="29AABCA1234B1Z5"
-                    className="mt-1 font-mono"
-                  />
-                  {gstStatus && (
-                    <p
-                      className={`mt-1 text-xs font-medium ${
-                        gstStatus.valid ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600'
-                      }`}
-                    >
-                      {gstStatus.valid
-                        ? `Verified GSTIN · State: ${gstStatus.stateName} (${gstStatus.stateCode}) · PAN: ${gstStatus.pan}`
-                        : gstStatus.error}
-                    </p>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div>
-                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">City</label>
-                    <Input
-                      value={city}
-                      onChange={(e) => setCity(e.target.value)}
-                      placeholder="Bengaluru"
-                      className="mt-1"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                      Collection UPI VPA
-                    </label>
-                    <Input
-                      value={upiVpa}
-                      onChange={(e) => setUpiVpa(e.target.value)}
-                      placeholder="yourbusiness@okicici"
-                      className="mt-1 font-mono"
-                    />
-                  </div>
-                </div>
-
-                <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={includeDemoData}
-                    onChange={(e) => setIncludeDemoData(e.target.checked)}
-                    className="mt-0.5"
-                  />
-                  <span>
-                    <strong className="text-slate-900 dark:text-white">Pre-load sample GST catalog &amp; invoices</strong> — Helpful for evaluating reports and GSTR-1 exports right away. Leave unchecked for a clean production ledger.
-                  </span>
-                </label>
-
-                <div className="flex items-center justify-between pt-2">
-                  <Button type="button" variant="outline" onClick={() => setRegStep(1)}>
-                    Back
-                  </Button>
-                  <Button type="submit" size="lg">
-                    <span>Continue to Admin Account</span>
-                    <ArrowRight className="h-4 w-4" />
-                  </Button>
-                </div>
-              </form>
-            )}
-
-            {/* STEP 3: ADMIN LOGIN CREDENTIALS */}
-            {regStep === 3 && (
-              <form onSubmit={handleCompleteEmailRegistration} className="mt-5 space-y-4">
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    Business: <strong className="text-slate-900 dark:text-white">{businessName}</strong>
-                  </span>
-                  <span>
-                    Plan: <strong className="text-indigo-600 dark:text-indigo-400">{activePlanObj.name} ({regCycle})</strong>
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  <div>
-                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Your Full Name *</label>
-                    <div className="relative mt-1">
-                      <User className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                      <Input
-                        required
-                        value={fullName}
-                        onChange={(e) => setFullName(e.target.value)}
-                        placeholder="Aarav Mehta"
-                        className="pl-9"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Mobile / Phone</label>
-                    <Input
-                      value={phone}
-                      onChange={(e) => setPhone(e.target.value)}
-                      placeholder="+91 98450 00000"
-                      className="mt-1 font-mono"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Admin Email ID *</label>
-                  <div className="relative mt-1">
-                    <Mail className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                    <Input
-                      type="email"
-                      required
-                      value={workEmail}
-                      onChange={(e) => setWorkEmail(e.target.value)}
-                      placeholder="owner@yourcompany.in"
-                      className="pl-9"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                    Password (min 6 characters) *
-                  </label>
-                  <div className="relative mt-1">
-                    <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                    <Input
-                      type="password"
-                      required
-                      minLength={6}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Create a secure password"
-                      className="pl-9"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
-                  <Button type="button" variant="outline" onClick={() => setRegStep(2)} disabled={authBusy}>
-                    Back
-                  </Button>
-                  <Button type="submit" size="lg" disabled={authBusy}>
-                    {authBusy ? 'Provisioning Workspace...' : 'Create Commercial Account'}
-                  </Button>
-                </div>
-              </form>
-            )}
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">3. Direct Customer Payments</h4>
+              <p className="mt-1">
+                When you display your Bank Account details or UPI ID on customer invoices, payments from your buyers go directly to you. Allientic Lab Technologies is not a party to transactions between you and your customers and charges zero commission on your invoice collections.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">4. GST Filing &amp; Tax Compliance Responsibility</h4>
+              <p className="mt-1">
+                VyaparFlow GST provides calculation tools, templates, and report exports to simplify accounting. You and your Chartered Accountant remain solely responsible for verifying invoice accuracy, HSN/SAC codes, tax rates, and final returns filed with government tax authorities.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">5. Acceptable Use</h4>
+              <p className="mt-1">
+                You must not use the service for fraudulent invoicing, unlawful goods/services, unauthorized access attempts, or distributing harmful content. Accounts violating these terms may be suspended without notice.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">6. Data Ownership &amp; Intellectual Property</h4>
+              <p className="mt-1">
+                You retain full ownership of all business records, invoices, and customer data you enter. The VyaparFlow GST name, design, templates, and software remain the exclusive intellectual property of Allientic Lab Technologies.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">7. Service Availability &amp; Limitation of Liability</h4>
+              <p className="mt-1">
+                Allientic Lab Technologies works to maintain reliable uptime and secure backups, though uninterrupted access cannot be guaranteed during maintenance or unforeseen outages. To the maximum extent permitted by Indian law, total liability is limited to the subscription fees paid by you in the preceding 3 months.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">8. Governing Law &amp; Changes</h4>
+              <p className="mt-1">
+                These Terms are governed by the laws of India. Allientic Lab Technologies may update these Terms periodically; continued use of VyaparFlow GST constitutes acceptance of the revised Terms.
+              </p>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+
+        {legalModal === 'privacy' && (
+          <div className="space-y-4 text-xs sm:text-sm leading-relaxed text-slate-600 dark:text-slate-300 max-h-[65vh] overflow-y-auto pr-1">
+            <p>
+              <strong>Allientic Lab Technologies</strong> respects your privacy and safeguards your business and customer data.
+            </p>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">Information We Collect</h4>
+              <p className="mt-1">
+                We store only the information needed to run your workspace: your name, business email, trade name, GSTIN (optional), bank/UPI details you choose to display on invoices, customer/vendor records, items, invoices, and billing history.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">How We Use Your Data</h4>
+              <p className="mt-1">
+                Your data is used strictly to generate invoices, render your payment QR codes, prepare GST summary reports, send account welcome/renewal messages, and provide customer support. We never sell or rent your data to advertisers or third parties.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">Data Security &amp; Your Rights</h4>
+              <p className="mt-1">
+                Passwords are stored securely using industry-standard cryptographic hashing, and workspace access is strictly separated per business. You may export your records or request account deletion anytime by emailing{' '}
+                <a href="mailto:support@allienticlab.in" className="text-indigo-600 dark:text-indigo-400 underline">
+                  support@allienticlab.in
+                </a>.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {legalModal === 'refund' && (
+          <div className="space-y-4 text-xs sm:text-sm leading-relaxed text-slate-600 dark:text-slate-300 max-h-[65vh] overflow-y-auto pr-1">
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">Free Forever Plan</h4>
+              <p className="mt-1">
+                The Free Forever plan costs ₹0 and carries no billing commitment or cancellation fee.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">Plan Cancellation</h4>
+              <p className="mt-1">
+                You may switch back to the Free plan or cancel a paid subscription anytime from your billing screen. Your paid access remains active through the end of your current paid billing period.
+              </p>
+            </div>
+            <div>
+              <h4 className="font-display font-semibold text-slate-900 dark:text-white">Refund Eligibility</h4>
+              <p className="mt-1">
+                Duplicate charges or verified accidental payments reported within 7 days of billing are eligible for a full refund to the original payment method. Please contact{' '}
+                <a href="mailto:support@allienticlab.in" className="text-indigo-600 dark:text-indigo-400 underline">
+                  support@allienticlab.in
+                </a>{' '}
+                with your invoice number for fast resolution.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {legalModal === 'contact' && (
+          <div className="space-y-4 text-xs sm:text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+            <p>
+              <strong>Allientic Lab Technologies</strong> builds modern, reliable business and compliance software crafted specifically for Indian entrepreneurs, retailers, and growing teams.
+            </p>
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 text-xs">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Company</span>
+                <span className="font-semibold text-slate-900 dark:text-white">Allientic Lab Technologies</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Product</span>
+                <span className="font-semibold text-slate-900 dark:text-white">VyaparFlow GST</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Email Support</span>
+                <a href="mailto:support@allienticlab.in" className="font-mono text-indigo-600 dark:text-indigo-400 hover:underline">
+                  support@allienticlab.in
+                </a>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Website</span>
+                <span className="font-mono text-slate-900 dark:text-white">vyaparflow.allienticlab.in</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Support Hours</span>
+                <span className="text-slate-900 dark:text-white">Mon – Sat, 9:30 AM – 6:30 PM IST</span>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Free Instant PDF Invoice Generator Modal */}
       <FreeInvoiceGeneratorModal
         open={freeGeneratorOpen}
         onClose={() => setFreeGeneratorOpen(false)}
         onStartTrial={() => {
           setFreeGeneratorOpen(false);
-          openTrialFlow('growth', billingCycle);
+          openSignupFlow('free');
         }}
       />
 
-      {infoModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs print:hidden">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-              <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                {infoModal === 'contact' && 'Contact Support & Enterprise Sales'}
-                {infoModal === 'privacy' && 'Data Security & Privacy Policy'}
-                {infoModal === 'terms' && 'Commercial Terms of Service'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setInfoModal(null)}
-                aria-label="Close dialog"
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="mt-4 space-y-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              {infoModal === 'contact' && (
-                <>
-                  <p>
-                    Need help migrating Tally ledgers, configuring PayU India / Zoho Payments, or onboarding multiple GST branches?
-                  </p>
-                  <div className="rounded-xl bg-slate-50 p-3.5 text-xs dark:bg-slate-800 space-y-1">
-                    <div><strong>Support Email:</strong> support@vyaparflow.allienticlab.in</div>
-                    <div><strong>Onboarding Hours:</strong> Mon–Sat · 9:30 AM to 7:00 PM IST</div>
-                    <div><strong>Headquarters:</strong> Bengaluru, Karnataka 560001</div>
-                  </div>
-                </>
-              )}
-              {infoModal === 'privacy' && (
-                <>
-                  <p>
-                    Every business workspace is strictly isolated per organization with encrypted transport (256-bit SSL) and encrypted payment gateway credential storage.
-                  </p>
-                  <p>
-                    Your customer lists, GST invoices, HSN catalogs, and payment records belong exclusively to your organization and can be exported anytime via Import &amp; Backup.
-                  </p>
-                </>
-              )}
-              {infoModal === 'terms' && (
-                <>
-                  <p>
-                    VyaparFlow GST provides a 14-day full-access trial with no card required. Commercial subscriptions renew monthly or annually in INR excluding 18% GST and can be canceled or changed inside Plans &amp; Billing.
-                  </p>
-                  <p>
-                    Businesses remain responsible for verifying HSN codes, e-Invoice IRP credentials, and statutory GSTR-1/3B filings with their Chartered Accountant prior to portal submission.
-                  </p>
-                </>
-              )}
-            </div>
-            <div className="mt-6 flex justify-end">
-              <Button size="md" onClick={() => setInfoModal(null)}>
-                Close
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Fallback Sign-In Modal */}
+      <Modal open={signInOpen} onOpenChange={setSignInOpen} title="Sign in to VyaparFlow GST" maxWidth="max-w-md">
+        <form onSubmit={handleFallbackSignIn} className="space-y-3">
+          <Input
+            required
+            type="email"
+            placeholder="Work Email"
+            value={loginEmail}
+            onChange={(e) => setLoginEmail(e.target.value)}
+          />
+          <Input
+            required
+            type="password"
+            placeholder="Password"
+            value={loginPassword}
+            onChange={(e) => setLoginPassword(e.target.value)}
+          />
+          <Button type="submit" className="w-full" disabled={authBusy}>
+            {authBusy ? 'Signing in...' : 'Sign In'}
+          </Button>
+        </form>
+      </Modal>
+
+      {/* Fallback Quick Signup Modal */}
+      <Modal
+        open={registerOpen}
+        onOpenChange={setRegisterOpen}
+        title={`Create Account — ${getPlanById(regForm.planId).name} Plan`}
+        description={
+          regForm.planId === 'free'
+            ? 'Free Forever (₹0/mo). No card required.'
+            : `Includes 14-day free trial, then ${formatINR(getPlanPriceInr(regForm.planId, billingCycle)).replace(/\.00$/, '')}/${billingCycle === 'annual' ? 'yr' : 'mo'}.`
+        }
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleFallbackRegister} className="space-y-3">
+          <Input
+            required
+            placeholder="Full Name"
+            value={regForm.name}
+            onChange={(e) => setRegForm({ ...regForm, name: e.target.value })}
+          />
+          <Input
+            required
+            type="email"
+            placeholder="Work Email"
+            value={regForm.email}
+            onChange={(e) => setRegForm({ ...regForm, email: e.target.value })}
+          />
+          <Input
+            required
+            type="password"
+            minLength={6}
+            placeholder="Password (min 6 characters)"
+            value={regForm.password}
+            onChange={(e) => setRegForm({ ...regForm, password: e.target.value })}
+          />
+          <Input
+            placeholder="Business Name"
+            value={regForm.businessName}
+            onChange={(e) => setRegForm({ ...regForm, businessName: e.target.value })}
+          />
+          <Input
+            maxLength={15}
+            placeholder="GSTIN (Optional)"
+            value={regForm.gstin}
+            onChange={(e) => setRegForm({ ...regForm, gstin: e.target.value.toUpperCase() })}
+            className="font-mono"
+          />
+          <Button type="submit" className="w-full" disabled={authBusy}>
+            {authBusy ? 'Creating Workspace...' : 'Create Account'}
+          </Button>
+        </form>
+      </Modal>
     </div>
   );
 };

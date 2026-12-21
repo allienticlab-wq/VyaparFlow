@@ -1,4 +1,4 @@
-export type PlanId = 'starter' | 'growth' | 'enterprise';
+export type PlanId = 'free' | 'starter' | 'growth' | 'enterprise';
 export type BillingCycle = 'monthly' | 'annual';
 
 export interface SubscriptionPlan {
@@ -10,6 +10,7 @@ export interface SubscriptionPlan {
   annualMonthlyPriceInr: number;
   annualTotalInr: number;
   trialDays: number;
+  isFree?: boolean;
   recommended?: boolean;
   limits: {
     invoicesPerMonth: number; // -1 = unlimited
@@ -23,27 +24,52 @@ export interface SubscriptionPlan {
 
 export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
   {
-    id: 'starter',
-    name: 'Starter',
-    targetAudience: 'For solo founders & small traders',
-    tagline: 'Essential GST billing, UPI collections, and GSTR filing exports.',
-    monthlyPriceInr: 499,
-    annualMonthlyPriceInr: 399,
-    annualTotalInr: 4788,
-    trialDays: 14,
+    id: 'free',
+    name: 'Free',
+    targetAudience: 'For freelancers, new shops & solo billing',
+    tagline: 'Free forever GST invoicing with your own Bank Details & UPI QR.',
+    monthlyPriceInr: 0,
+    annualMonthlyPriceInr: 0,
+    annualTotalInr: 0,
+    trialDays: 0,
+    isFree: true,
     limits: {
-      invoicesPerMonth: 150,
-      teamUsers: 2,
+      invoicesPerMonth: 25,
+      teamUsers: 1,
       businesses: 1,
       branches: 1,
       warehouses: 1,
     },
     capabilities: [
-      'Up to 150 GST tax invoices / month',
-      '1 Business GSTIN & 2 Team Users',
+      'Up to 25 GST tax invoices / month',
+      '1 Business GSTIN & 1 User login',
+      'Bank Details & customizable UPI QR collection',
+      'Standard PDF & WhatsApp invoice share links',
+      'GSTR-1 B2B, B2C & HSN Excel/CSV export',
+    ],
+  },
+  {
+    id: 'starter',
+    name: 'Starter',
+    targetAudience: 'For solo founders & small traders',
+    tagline: 'Affordable GST billing, quotes, POS receipts, and GSTR exports.',
+    monthlyPriceInr: 199,
+    annualMonthlyPriceInr: 166,
+    annualTotalInr: 1990,
+    trialDays: 14,
+    limits: {
+      invoicesPerMonth: 250,
+      teamUsers: 3,
+      businesses: 1,
+      branches: 2,
+      warehouses: 2,
+    },
+    capabilities: [
+      'Up to 250 GST tax invoices / month',
+      '1 Business, 2 Branch GSTINs & 3 Team Users',
       '10 PDF & thermal invoice templates with UPI QR',
-      'PayU & Zoho Payments SDK links',
-      'GSTR-1 & GSTR-3B JSON/CSV reports',
+      'Quotes, Proformas & Delivery Challans',
+      'GSTR-1 & GSTR-3B JSON, CSV & Excel exports',
     ],
   },
   {
@@ -51,25 +77,25 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     name: 'Growth',
     targetAudience: 'For growing SMBs, distributors & retailers',
     tagline: 'Full inventory, POS billing, e-Invoicing, and automated reminders.',
-    monthlyPriceInr: 1499,
-    annualMonthlyPriceInr: 1199,
-    annualTotalInr: 14388,
+    monthlyPriceInr: 499,
+    annualMonthlyPriceInr: 416,
+    annualTotalInr: 4990,
     trialDays: 14,
     recommended: true,
     limits: {
-      invoicesPerMonth: 1500,
+      invoicesPerMonth: 2500,
       teamUsers: 10,
       businesses: 3,
       branches: 5,
       warehouses: 5,
     },
     capabilities: [
-      'Up to 1,500 GST invoices / month',
+      'Up to 2,500 GST invoices / month',
       '3 Businesses, 5 Branches & 10 Team Users',
-      'NIC IRP e-Invoicing (IRN) & E-Way Bills',
-      'Offline-ready POS & 5 Warehouses',
-      'Automated email reminders (SMTP / Resend)',
-      'Customer Portal & Online Storefront link',
+      'e-Invoicing (IRN) & E-Way Bill generation',
+      'Offline-ready retail counter & 5 Warehouses',
+      'Automated invoice & due-date email reminders',
+      'Customer Portal & Online Catalog link',
     ],
   },
   {
@@ -77,9 +103,9 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
     name: 'Enterprise',
     targetAudience: 'For multi-branch enterprises & CA firms',
     tagline: 'Unlimited billing volume, multi-entity consolidation, and Tally sync.',
-    monthlyPriceInr: 3999,
-    annualMonthlyPriceInr: 3199,
-    annualTotalInr: 38388,
+    monthlyPriceInr: 999,
+    annualMonthlyPriceInr: 833,
+    annualTotalInr: 9990,
     trialDays: 14,
     limits: {
       invoicesPerMonth: -1,
@@ -92,15 +118,19 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
       'Unlimited GST invoices, quotes & POS bills',
       'Up to 15 Businesses & 25 Branch GSTINs',
       'Unlimited team logins with granular role permissions',
-      'Tally XML & Bulk Excel/CSV automation',
-      'Encrypted PayU, Zoho & IRP API key vault',
-      'Immutable audit logs & priority onboarding',
+      'Tally XML & Bulk Excel/CSV data import',
+      'Complete GST return preparation & compliance tools',
+      'Full activity history & priority onboarding',
     ],
   },
 ];
 
+export function isFreePlan(planId: string | undefined | null): boolean {
+  return planId === 'free';
+}
+
 export function getPlanById(planId: string | undefined | null): SubscriptionPlan {
-  return SUBSCRIPTION_PLANS.find((p) => p.id === planId) ?? SUBSCRIPTION_PLANS[1]!;
+  return SUBSCRIPTION_PLANS.find((p) => p.id === planId) ?? SUBSCRIPTION_PLANS[0]!;
 }
 
 export function getPlanPriceInr(planId: PlanId, cycle: BillingCycle): number {

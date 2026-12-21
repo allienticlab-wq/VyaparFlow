@@ -118,7 +118,7 @@ export interface CommercialRegisterPayload {
     ifsc?: string;
     branch?: string;
   };
-  planId?: 'starter' | 'growth' | 'enterprise';
+  planId?: 'free' | 'starter' | 'growth' | 'enterprise';
   billingCycle?: 'monthly' | 'annual';
   includeDemoData?: boolean;
 }

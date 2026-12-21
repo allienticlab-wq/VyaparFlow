@@ -23,10 +23,11 @@ import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
 import { validateGSTIN } from '../shared/gst.ts';
 import type { OrgIntegrationsInfo, OrgMember, OrgRole, WorkspaceData } from '../types/app.ts';
+import { AdminSaasCustomersPanel } from './AdminSaasCustomersPanel.tsx';
 import { SubscriptionBillingView } from './SubscriptionBillingView.tsx';
 import { Button, Card, CHECKBOX_CLASS, Input, Modal, Select, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
 
-type AdminTab = 'apis' | 'users' | 'business' | 'series' | 'billing' | 'audit';
+type AdminTab = 'customers' | 'apis' | 'users' | 'business' | 'series' | 'billing' | 'audit';
 
 export const AdminPortalView: React.FC<{
   workspace: WorkspaceData;
@@ -36,7 +37,7 @@ export const AdminPortalView: React.FC<{
   onReloadBootstrap: () => void;
 }> = ({ workspace, effectiveRole, onChangeSimulatedRole, onRefresh, onReloadBootstrap }) => {
   const isAdmin = workspace.role === 'Admin';
-  const [tab, setTab] = useState<AdminTab>(isAdmin ? 'apis' : 'users');
+  const [tab, setTab] = useState<AdminTab>(isAdmin ? 'customers' : 'users');
   const [integrations, setIntegrations] = useState<OrgIntegrationsInfo>(
     workspace.integrations ?? {
       payuEnabled: true,
@@ -490,6 +491,7 @@ export const AdminPortalView: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
           {[
+            { id: 'customers', label: 'SaaS Customers & Mail', icon: Users, adminOnly: true },
             { id: 'apis', label: 'SDKs & API Keys', icon: KeyRound, adminOnly: true },
             { id: 'users', label: 'Users, Login & Roles', icon: Users, adminOnly: false },
             { id: 'business', label: 'Business, Branches & Warehouses', icon: Building2, adminOnly: true },
@@ -524,6 +526,11 @@ export const AdminPortalView: React.FC<{
           </Button>
         )}
       </div>
+
+      {/* TAB 0: SAAS CUSTOMERS & RENEWAL INVOICING */}
+      {tab === 'customers' && isAdmin && (
+        <AdminSaasCustomersPanel onRefresh={onRefresh} />
+      )}
 
       {/* TAB 1: SDKs & API KEYS */}
       {tab === 'apis' && isAdmin && (

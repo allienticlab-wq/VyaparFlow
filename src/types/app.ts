@@ -125,7 +125,7 @@ export interface OrgIntegrationsInfo {
 export interface OrgSubscription {
   id: number;
   orgId: number;
-  planId: 'starter' | 'growth' | 'enterprise';
+  planId: 'free' | 'starter' | 'growth' | 'enterprise';
   billingCycle: 'monthly' | 'annual';
   status: 'trialing' | 'active' | 'past_due' | 'cancelled';
   priceInr: number;
@@ -142,7 +142,7 @@ export interface SubscriptionInvoiceRecord {
   orgId: number;
   subscriptionId: number;
   receiptNumber: string;
-  planId: 'starter' | 'growth' | 'enterprise';
+  planId: 'free' | 'starter' | 'growth' | 'enterprise';
   billingCycle: 'monthly' | 'annual';
   subtotalInr: number;
   gstInr: number;
@@ -150,7 +150,11 @@ export interface SubscriptionInvoiceRecord {
   paymentProvider: string;
   gatewayRef: string;
   status: string;
-  paidAt: string;
+  dueDate?: string;
+  notes?: string;
+  emailedAt?: string | null;
+  paidAt: string | null;
+  createdAt?: string;
 }
 
 export interface Party {

@@ -106,7 +106,7 @@ export async function ensureUserSeeded(
   const city = opts?.city?.trim() || 'Bengaluru';
   const phone = opts?.phone?.trim() || '';
   const upiVpa = opts?.upiVpa?.trim() || 'billing@okicici';
-  const planId: PlanId = opts?.planId ?? 'growth';
+  const planId: PlanId = opts?.planId ?? 'free';
   const billingCycle: BillingCycle = opts?.billingCycle ?? 'monthly';
   const includeDemoData = Boolean(opts?.includeDemoData);
 
@@ -153,18 +153,19 @@ export async function ensureUserSeeded(
     })
     .returning();
 
-  // 2. Provision 14-Day Commercial Trial Subscription
-  const trialEndsAt = new Date(Date.now() + 14 * 86400_000);
+  // 2. Provision Free Forever or 14-Day Commercial Trial Subscription
+  const isFree = planId === 'free';
+  const trialEndsAt = new Date(Date.now() + (isFree ? 3650 : 14) * 86400_000);
   await db.insert(subscriptions).values({
     orgId: org1.id,
     planId,
     billingCycle,
-    status: 'trialing',
+    status: isFree ? 'active' : 'trialing',
     priceInr: getPlanPriceInr(planId, billingCycle),
     trialEndsAt,
     currentPeriodStart: new Date(),
     currentPeriodEnd: trialEndsAt,
-    autoRenew: true,
+    autoRenew: !isFree,
     paymentProvider: 'none',
   });
 

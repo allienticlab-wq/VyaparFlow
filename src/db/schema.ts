@@ -671,10 +671,10 @@ export const subscriptions = pgTable('subscriptions', {
     .references(() => organizations.id, { onDelete: 'cascade' })
     .notNull()
     .unique(),
-  planId: text('plan_id').notNull().default('growth'), // starter | growth | enterprise
+  planId: text('plan_id').notNull().default('free'), // free | starter | growth | enterprise
   billingCycle: text('billing_cycle').notNull().default('monthly'), // monthly | annual
-  status: text('status').notNull().default('trialing'), // trialing | active | past_due | cancelled
-  priceInr: doublePrecision('price_inr').notNull().default(1499),
+  status: text('status').notNull().default('active'), // trialing | active | past_due | cancelled
+  priceInr: doublePrecision('price_inr').notNull().default(0),
   trialEndsAt: timestamp('trial_ends_at').notNull(),
   currentPeriodStart: timestamp('current_period_start').defaultNow().notNull(),
   currentPeriodEnd: timestamp('current_period_end').notNull(),
@@ -701,7 +701,10 @@ export const subscriptionInvoices = pgTable('subscription_invoices', {
   totalInr: doublePrecision('total_inr').notNull(),
   paymentProvider: text('payment_provider').notNull(),
   gatewayRef: text('gateway_ref').notNull().default(''),
-  status: text('status').notNull().default('paid'),
-  paidAt: timestamp('paid_at').defaultNow().notNull(),
+  status: text('status').notNull().default('paid'), // pending | paid | overdue | cancelled
+  dueDate: text('due_date').notNull().default(''),
+  notes: text('notes').notNull().default(''),
+  emailedAt: timestamp('emailed_at'),
+  paidAt: timestamp('paid_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
