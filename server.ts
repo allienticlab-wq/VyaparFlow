@@ -6,6 +6,7 @@ import { pool } from './src/db/index.ts';
 import { startEmailScheduler, stopEmailScheduler } from './src/server/mailer.ts';
 import { startRecurringScheduler, stopRecurringScheduler } from './src/server/recurring-scheduler.ts';
 import { startRenewalScheduler, stopRenewalScheduler } from './src/server/saas-mailer.ts';
+import { runStartupResetAndMasterBootstrap } from './src/server/easypanel-reset.ts';
 import { createApiRouter } from './src/server/routes.ts';
 
 dotenv.config();
@@ -54,6 +55,8 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 }
 
 async function bootstrapServer() {
+  await runStartupResetAndMasterBootstrap();
+
   const app = express();
   const isProd = process.env['NODE_ENV'] === 'production';
 

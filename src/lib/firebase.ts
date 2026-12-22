@@ -9,6 +9,7 @@ export interface SessionUser {
 export interface SetupStatusResponse {
   setupRequired: boolean;
   adminExists: boolean;
+  masterActivationAvailable?: boolean;
 }
 
 // Active user metadata held in JS memory; persistent auth lives in an HttpOnly cookie set by the server
@@ -67,20 +68,16 @@ export async function restoreSession(): Promise<SessionUser | null> {
 export async function fetchSetupStatus(): Promise<SetupStatusResponse> {
   const resp = await fetch('/api/auth/setup-status', { credentials: 'same-origin' });
   if (!resp.ok) {
-    return { setupRequired: false, adminExists: true };
+    return { setupRequired: false, adminExists: true, masterActivationAvailable: false };
   }
   return (await resp.json()) as SetupStatusResponse;
 }
 
-export interface AdminSetupPayload {
-  name: string;
+export interface MasterActivatePayload {
   email: string;
   password: string;
-  businessName: string;
-  legalName?: string;
-  gstin?: string;
-  city?: string;
-  phone?: string;
+  name?: string;
+  businessName?: string;
 }
 
 async function readJsonSafe<T>(resp: Response): Promise<T | null> {
@@ -91,12 +88,15 @@ async function readJsonSafe<T>(resp: Response): Promise<T | null> {
   }
 }
 
-export async function setupFirstAdmin(payload: AdminSetupPayload): Promise<SessionUser> {
-  const resp = await fetch('/api/auth/setup-admin', {
+export async function activateMasterAccount(payload: MasterActivatePayload): Promise<SessionUser> {
+  const resp = await fetch('/api/auth/master-activate', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      email: payload.email.trim(),
+    }),
   });
   const data = await readJsonSafe<{
     token?: string;
@@ -104,9 +104,45 @@ export async function setupFirstAdmin(payload: AdminSetupPayload): Promise<Sessi
     error?: string;
   }>(resp);
   if (!resp.ok || !data?.token || !data?.user) {
-    throw new Error(data?.error || 'Failed to complete first-time admin setup');
+    throw new Error(data?.error || 'Failed to activate Master account');
   }
   memorySessionToken = data.token;
+  memorySessionUser = {
+    uid: data.user.uid,
+    email: data.user.email,
+    name: data.user.name,
+    isPlatformAdmin: Boolean(data.user.isPlatformAdmin),
+    authMethod: 'password',
+  };
+  emitAuthState(memorySessionUser);
+  return memorySessionUser;
+}
+
+export async function updateAccountCredentials(payload: {
+  currentPassword?: string;
+  newEmail: string;
+  newPassword?: string;
+}): Promise<SessionUser> {
+  const resp = await authFetch('/api/auth/change-credentials', {
+    method: 'POST',
+    body: JSON.stringify({
+      currentPassword: payload.currentPassword || undefined,
+      newEmail: payload.newEmail.trim(),
+      newPassword: payload.newPassword?.trim() || undefined,
+    }),
+  });
+  const data = await readJsonSafe<{
+    ok?: boolean;
+    token?: string;
+    user?: { uid: string; email: string; name: string; isPlatformAdmin?: boolean };
+    error?: string;
+  }>(resp);
+  if (!resp.ok || !data?.user) {
+    throw new Error(data?.error || 'Failed to update login credentials');
+  }
+  if (data.token) {
+    memorySessionToken = data.token;
+  }
   memorySessionUser = {
     uid: data.user.uid,
     email: data.user.email,

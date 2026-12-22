@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { authFetch } from '../lib/firebase.ts';
+import { authFetch, updateAccountCredentials } from '../lib/firebase.ts';
 import { validateGSTIN } from '../shared/gst.ts';
 import type { OrgIntegrationsInfo, OrgMember, OrgRole, WorkspaceData } from '../types/app.ts';
 import { AdminSaasCustomersPanel } from './AdminSaasCustomersPanel.tsx';
@@ -31,11 +31,12 @@ type AdminTab = 'customers' | 'apis' | 'users' | 'business' | 'series' | 'billin
 
 export const AdminPortalView: React.FC<{
   workspace: WorkspaceData;
+  userEmail?: string;
   effectiveRole: OrgRole;
   onChangeSimulatedRole: (role: OrgRole) => void;
   onRefresh: () => void;
   onReloadBootstrap: () => void;
-}> = ({ workspace, effectiveRole, onChangeSimulatedRole, onRefresh, onReloadBootstrap }) => {
+}> = ({ workspace, userEmail = '', effectiveRole, onChangeSimulatedRole, onRefresh, onReloadBootstrap }) => {
   const isAdmin = workspace.role === 'Admin';
   const [tab, setTab] = useState<AdminTab>(isAdmin ? 'customers' : 'users');
   const [integrations, setIntegrations] = useState<OrgIntegrationsInfo>(
@@ -87,7 +88,13 @@ export const AdminPortalView: React.FC<{
   });
   const [resetMember, setResetMember] = useState<OrgMember | null>(null);
   const [resetPasswordVal, setResetPasswordVal] = useState('');
-  const [myPwdForm, setMyPwdForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
+  const [myPwdForm, setMyPwdForm] = useState({
+    currentPassword: '',
+    newEmail: userEmail || workspace.organization.email || '',
+    newPassword: '',
+    confirmPassword: '',
+  });
+  const [showMyPwd, setShowMyPwd] = useState(false);
   const [savingMyPwd, setSavingMyPwd] = useState(false);
 
   // Business, Branches, Warehouses
@@ -274,9 +281,14 @@ export const AdminPortalView: React.FC<{
     onRefresh();
   };
 
-  const handleChangeMyPassword = async (e: React.FormEvent) => {
+  const handleChangeMyCredentials = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (myPwdForm.newPassword.length < 6) {
+    const cleanEmail = myPwdForm.newEmail.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      toast.error('Enter a valid Email ID.');
+      return;
+    }
+    if (myPwdForm.newPassword && myPwdForm.newPassword.length < 6) {
       toast.error('New password must be at least 6 characters.');
       return;
     }
@@ -286,22 +298,21 @@ export const AdminPortalView: React.FC<{
     }
     setSavingMyPwd(true);
     try {
-      const resp = await authFetch('/api/auth/change-password', {
-        method: 'POST',
-        body: JSON.stringify({
-          currentPassword: myPwdForm.currentPassword || undefined,
-          newPassword: myPwdForm.newPassword,
-        }),
+      const updatedUser = await updateAccountCredentials({
+        currentPassword: myPwdForm.currentPassword || undefined,
+        newEmail: cleanEmail,
+        newPassword: myPwdForm.newPassword || undefined,
       });
-      if (!resp.ok) {
-        const d = (await resp.json()) as { error?: string };
-        throw new Error(d.error || 'Password update failed');
-      }
-      toast.success('Your password has been updated');
-      setMyPwdForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+      toast.success(`Login credentials updated (${updatedUser.email})`);
+      setMyPwdForm({
+        currentPassword: '',
+        newEmail: updatedUser.email,
+        newPassword: '',
+        confirmPassword: '',
+      });
       onRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Password update failed');
+      toast.error(err instanceof Error ? err.message : 'Credentials update failed');
     } finally {
       setSavingMyPwd(false);
     }
@@ -1088,50 +1099,81 @@ export const AdminPortalView: React.FC<{
             </>
           )}
 
-          {/* Self-service Change Password */}
+          {/* Self-service Change Email & Password */}
           <Card className="p-5 max-w-xl space-y-4">
-            <div className="flex items-center gap-2 font-display text-sm font-semibold">
-              <Lock className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-              <span>Change / Set My Email Login Password</span>
+            <div>
+              <div className="flex items-center gap-2 font-display text-sm font-semibold">
+                <Lock className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                <span>Master &amp; Account Credentials (Change Email ID &amp; Password)</span>
+              </div>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Update your sign-in Email ID, Password, or both. Leave the new password fields blank to keep your existing password.
+              </p>
             </div>
-            <form onSubmit={handleChangeMyPassword} className="space-y-3">
+            <form onSubmit={handleChangeMyCredentials} className="space-y-3">
+              <div>
+                <label className="text-xs text-slate-500 dark:text-slate-400">Login Email ID *</label>
+                <div className="relative mt-1">
+                  <Mail className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                  <Input
+                    type="email"
+                    required
+                    value={myPwdForm.newEmail}
+                    onChange={(e) => setMyPwdForm({ ...myPwdForm, newEmail: e.target.value })}
+                    placeholder="master@yourdomain.in"
+                    className="pl-9"
+                  />
+                </div>
+              </div>
               <div>
                 <label className="text-xs text-slate-500 dark:text-slate-400">
-                  Current Password (leave blank if you first signed in with Google)
+                  Current Password *
                 </label>
-                <Input
-                  type="password"
-                  value={myPwdForm.currentPassword}
-                  onChange={(e) => setMyPwdForm({ ...myPwdForm, currentPassword: e.target.value })}
-                  className="mt-1"
-                />
+                <div className="relative mt-1">
+                  <Input
+                    type={showMyPwd ? 'text' : 'password'}
+                    required
+                    value={myPwdForm.currentPassword}
+                    onChange={(e) => setMyPwdForm({ ...myPwdForm, currentPassword: e.target.value })}
+                    placeholder="Verify current password"
+                    className="pr-10"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowMyPwd((v) => !v)}
+                    aria-label={showMyPwd ? 'Hide passwords' : 'Show passwords'}
+                    className="absolute right-2.5 top-2.5 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    {showMyPwd ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="text-xs text-slate-500 dark:text-slate-400">New Password (min 6 chars)</label>
+                  <label className="text-xs text-slate-500 dark:text-slate-400">New Password (optional, min 6 chars)</label>
                   <Input
-                    type="password"
-                    required
+                    type={showMyPwd ? 'text' : 'password'}
                     minLength={6}
                     value={myPwdForm.newPassword}
                     onChange={(e) => setMyPwdForm({ ...myPwdForm, newPassword: e.target.value })}
+                    placeholder="Leave blank to keep current"
                     className="mt-1"
                   />
                 </div>
                 <div>
                   <label className="text-xs text-slate-500 dark:text-slate-400">Confirm New Password</label>
                   <Input
-                    type="password"
-                    required
+                    type={showMyPwd ? 'text' : 'password'}
                     minLength={6}
                     value={myPwdForm.confirmPassword}
                     onChange={(e) => setMyPwdForm({ ...myPwdForm, confirmPassword: e.target.value })}
+                    placeholder="Re-enter new password"
                     className="mt-1"
                   />
                 </div>
               </div>
               <Button type="submit" size="sm" disabled={savingMyPwd}>
-                {savingMyPwd ? 'Updating...' : 'Update My Password'}
+                {savingMyPwd ? 'Saving Credentials...' : 'Save Email & Password'}
               </Button>
             </form>
           </Card>

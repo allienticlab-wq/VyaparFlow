@@ -13,7 +13,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "db:reset": "tsx src/server/easypanel-reset.ts --force"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -542,7 +542,7 @@ export function createApiRouter(): Router {
     };
   }
 
-  // ---------------- FIRST-TIME PLATFORM ADMIN SETUP & EMAIL/PASSWORD AUTH ----------------
+  // ---------------- MASTER ACTIVATION & EMAIL/PASSWORD AUTH ----------------
   router.get('/auth/setup-status', async (_req, res: Response) => {
     try {
       const admins = await db
@@ -551,39 +551,36 @@ export function createApiRouter(): Router {
         .where(eq(users.isPlatformAdmin, true))
         .limit(1);
       const adminExists = admins.length > 0;
-      res.json({ setupRequired: !adminExists, adminExists });
+      res.json({
+        setupRequired: false,
+        adminExists,
+        masterActivationAvailable: !adminExists,
+      });
     } catch (err) {
       console.error('Setup status error:', err);
-      res.status(500).json({ error: 'Unable to check setup status' });
+      res.status(500).json({ error: 'Unable to check activation status' });
     }
   });
 
-  router.post('/auth/setup-admin', async (req, res: Response) => {
+  router.post('/auth/master-activate', async (req, res: Response) => {
     const schema = z.object({
-      name: z.string().min(2),
-      email: z.string().email(),
-      password: z.string().min(6),
-      businessName: z.string().min(2),
-      legalName: z.string().optional(),
-      gstin: z.string().optional(),
-      city: z.string().optional(),
-      phone: z.string().optional(),
+      email: z.string().trim().email('Enter a valid Master Email ID.'),
+      password: z.string().min(6, 'Master Password must be at least 6 characters.'),
+      name: z.string().min(2).optional(),
+      businessName: z.string().min(2).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid admin setup details (min 6 char password)' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Valid Master Email ID and password (min 6 chars) required' });
       return;
-    }
-    if (parsed.data.gstin && parsed.data.gstin.trim()) {
-      const gstCheck = validateGSTIN(parsed.data.gstin.trim());
-      if (!gstCheck.valid) {
-        res.status(400).json({ error: gstCheck.error });
-        return;
-      }
     }
 
     try {
-      const createdAdmin = await db.transaction(async (tx) => {
+      const normalizedEmail = parsed.data.email.trim().toLowerCase();
+      const masterName = parsed.data.name?.trim() || 'Master Admin';
+      const masterBusiness = parsed.data.businessName?.trim() || 'Master Workspace';
+
+      const createdMaster = await db.transaction(async (tx) => {
         const existingAdmins = await tx
           .select({ id: users.id })
           .from(users)
@@ -592,14 +589,13 @@ export function createApiRouter(): Router {
         if (existingAdmins.length > 0) {
           return null;
         }
-        const normalizedEmail = parsed.data.email.trim().toLowerCase();
         const passHash = hashPassword(parsed.data.password);
         const [existingUser] = await tx.select().from(users).where(eq(users.email, normalizedEmail));
         if (existingUser) {
           const [updated] = await tx
             .update(users)
             .set({
-              name: parsed.data.name.trim(),
+              name: masterName,
               passwordHash: passHash,
               isPlatformAdmin: true,
               isActive: true,
@@ -615,7 +611,7 @@ export function createApiRouter(): Router {
           .values({
             uid,
             email: normalizedEmail,
-            name: parsed.data.name.trim(),
+            name: masterName,
             passwordHash: passHash,
             isPlatformAdmin: true,
             isActive: true,
@@ -625,43 +621,39 @@ export function createApiRouter(): Router {
         return inserted;
       });
 
-      if (!createdAdmin) {
-        res.status(409).json({ error: 'Platform Admin has already been configured. Please sign in.' });
+      if (!createdMaster) {
+        res.status(409).json({ error: 'Master account is already activated. Please sign in with your Master ID & Password.' });
         return;
       }
 
-      await ensureUserSeeded(createdAdmin.id, createdAdmin.email, createdAdmin.name, {
-        businessName: parsed.data.businessName,
-        legalName: parsed.data.legalName,
-        gstin: parsed.data.gstin,
-        city: parsed.data.city,
-        phone: parsed.data.phone,
+      await ensureUserSeeded(createdMaster.id, createdMaster.email, createdMaster.name, {
+        businessName: masterBusiness,
         planId: 'enterprise',
         billingCycle: 'annual',
         isPlatformAdmin: true,
       });
 
       const token = signSessionToken({
-        uid: createdAdmin.uid,
-        userId: createdAdmin.id,
-        email: createdAdmin.email,
-        name: createdAdmin.name,
+        uid: createdMaster.uid,
+        userId: createdMaster.id,
+        email: createdMaster.email,
+        name: createdMaster.name,
       });
 
       setSessionCookie(req, res, token);
       res.status(201).json({
         token,
         user: {
-          id: createdAdmin.id,
-          uid: createdAdmin.uid,
-          email: createdAdmin.email,
-          name: createdAdmin.name,
+          id: createdMaster.id,
+          uid: createdMaster.uid,
+          email: createdMaster.email,
+          name: createdMaster.name,
           isPlatformAdmin: true,
         },
       });
     } catch (err) {
-      console.error('Admin setup error:', err);
-      res.status(500).json({ error: 'Failed to complete first-time admin setup' });
+      console.error('Master activation error:', err);
+      res.status(500).json({ error: 'Failed to activate Master account' });
     }
   });
 
@@ -710,30 +702,21 @@ export function createApiRouter(): Router {
           return { conflict: true as const };
         }
 
-        // Force Platform Admin creation on the very first signup when no admin exists yet
-        const existingAdmins = await tx
-          .select({ id: users.id })
-          .from(users)
-          .where(eq(users.isPlatformAdmin, true))
-          .limit(1);
-        const forceFirstAdmin = existingAdmins.length === 0;
-
         if (existing) {
           const [updated] = await tx
             .update(users)
             .set({
               name: parsed.data.name.trim(),
               passwordHash: passHash,
-              isPlatformAdmin: forceFirstAdmin ? true : existing.isPlatformAdmin,
               isActive: true,
               lastLoginAt: new Date(),
             })
             .where(eq(users.id, existing.id))
             .returning();
-          return { conflict: false as const, userRow: updated, forceFirstAdmin };
+          return { conflict: false as const, userRow: updated };
         }
 
-        const uid = `${forceFirstAdmin ? 'adm' : 'pwd'}_${crypto.randomBytes(10).toString('hex')}`;
+        const uid = `pwd_${crypto.randomBytes(10).toString('hex')}`;
         const [created] = await tx
           .insert(users)
           .values({
@@ -741,20 +724,20 @@ export function createApiRouter(): Router {
             email: normalizedEmail,
             name: parsed.data.name.trim(),
             passwordHash: passHash,
-            isPlatformAdmin: forceFirstAdmin,
+            isPlatformAdmin: false,
             isActive: true,
             lastLoginAt: new Date(),
           })
           .returning();
-        return { conflict: false as const, userRow: created, forceFirstAdmin };
+        return { conflict: false as const, userRow: created };
       });
 
       if (txResult.conflict) {
         res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
         return;
       }
-      const { userRow, forceFirstAdmin } = txResult;
-      const chosenPlan: PlanId = forceFirstAdmin ? 'enterprise' : (parsed.data.planId ?? 'free');
+      const { userRow } = txResult;
+      const chosenPlan: PlanId = parsed.data.planId ?? 'free';
 
       await ensureUserSeeded(userRow.id, userRow.email, userRow.name, {
         businessName: parsed.data.businessName,
@@ -766,8 +749,8 @@ export function createApiRouter(): Router {
         upiPayeeName: parsed.data.upiPayeeName,
         bankDetails: parsed.data.bankDetails,
         planId: chosenPlan,
-        billingCycle: forceFirstAdmin ? 'annual' : parsed.data.billingCycle,
-        isPlatformAdmin: forceFirstAdmin,
+        billingCycle: parsed.data.billingCycle,
+        isPlatformAdmin: Boolean(userRow.isPlatformAdmin),
       });
 
       const welcomeTrialEnd = chosenPlan === 'free' ? null : new Date(Date.now() + 14 * 86400_000);
@@ -1032,6 +1015,95 @@ export function createApiRouter(): Router {
       .set({ passwordHash: hashPassword(parsed.data.newPassword) })
       .where(eq(users.id, userRow.id));
     res.json({ ok: true });
+  });
+
+  router.post('/auth/change-credentials', requireAuth, async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      currentPassword: z.string().optional(),
+      newEmail: z.string().trim().email('Enter a valid Email ID.'),
+      newPassword: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid credential details.' });
+      return;
+    }
+
+    const nextPassword = parsed.data.newPassword?.trim() || '';
+    if (nextPassword && nextPassword.length < 6) {
+      res.status(400).json({ error: 'New password must be at least 6 characters.' });
+      return;
+    }
+
+    const [userRow] = await db.select().from(users).where(eq(users.id, req.dbUserId!));
+    if (!userRow) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+
+    if (userRow.passwordHash) {
+      if (!parsed.data.currentPassword || !verifyPassword(parsed.data.currentPassword, userRow.passwordHash)) {
+        res.status(400).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+    }
+
+    const normalizedNewEmail = parsed.data.newEmail.trim().toLowerCase();
+    const oldEmail = userRow.email.trim().toLowerCase();
+
+    if (normalizedNewEmail !== oldEmail) {
+      const [conflictUser] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.email, normalizedNewEmail))
+        .limit(1);
+      if (conflictUser && conflictUser.id !== userRow.id) {
+        res.status(409).json({ error: 'That Email ID is already registered to another user.' });
+        return;
+      }
+    }
+
+    const [updatedUser] = await db.transaction(async (tx) => {
+      const patch: Partial<typeof users.$inferInsert> = {
+        email: normalizedNewEmail,
+      };
+      if (nextPassword) {
+        patch.passwordHash = hashPassword(nextPassword);
+      }
+      const [u] = await tx.update(users).set(patch).where(eq(users.id, userRow.id)).returning();
+
+      if (normalizedNewEmail !== oldEmail) {
+        await tx
+          .update(orgMembers)
+          .set({ email: normalizedNewEmail })
+          .where(eq(orgMembers.userId, userRow.id));
+        await tx
+          .update(organizations)
+          .set({ email: normalizedNewEmail })
+          .where(and(eq(organizations.ownerUserId, userRow.id), eq(organizations.email, oldEmail)));
+      }
+      return [u];
+    });
+
+    const token = signSessionToken({
+      uid: updatedUser!.uid,
+      userId: updatedUser!.id,
+      email: updatedUser!.email,
+      name: updatedUser!.name,
+    });
+    setSessionCookie(req, res, token);
+
+    res.json({
+      ok: true,
+      token,
+      user: {
+        id: updatedUser!.id,
+        uid: updatedUser!.uid,
+        email: updatedUser!.email,
+        name: updatedUser!.name,
+        isPlatformAdmin: Boolean(updatedUser!.isPlatformAdmin),
+      },
+    });
   });
 
   router.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) => {
