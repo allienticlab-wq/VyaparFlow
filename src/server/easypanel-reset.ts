@@ -1,8 +1,11 @@
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { db, pool } from '../db/index.ts';
+import { hashPassword } from './crypto-utils.ts';
+import { ensureUserSeeded } from './seed.ts';
 import {
   auditLogs,
   branches,
@@ -153,6 +156,7 @@ export async function runStartupResetAndMasterBootstrap(options?: { forceWipe?: 
         );
       }
 
+      await ensureAdminFromEnv();
       return;
     } catch (err) {
       if (attempt < maxAttempts) {
@@ -162,6 +166,62 @@ export async function runStartupResetAndMasterBootstrap(options?: { forceWipe?: 
       throw err;
     }
   }
+}
+
+async function ensureAdminFromEnv(): Promise<void> {
+  const adminEmail = process.env['ADMIN_EMAIL']?.trim().toLowerCase();
+  const adminPassword = process.env['ADMIN_PASSWORD'];
+  if (!adminEmail || !adminPassword || adminPassword.length < 6) {
+    return;
+  }
+  const existingAdmins = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.isPlatformAdmin, true))
+    .limit(1);
+  if (existingAdmins.length > 0) {
+    return;
+  }
+
+  const adminName = process.env['ADMIN_NAME']?.trim() || 'Platform Admin';
+  const businessName = process.env['ADMIN_BUSINESS_NAME']?.trim() || 'VyaparFlow Admin';
+  const passHash = hashPassword(adminPassword);
+
+  const [existingUser] = await db.select().from(users).where(eq(users.email, adminEmail));
+  const adminUser = existingUser
+    ? (
+        await db
+          .update(users)
+          .set({
+            name: adminName,
+            passwordHash: passHash,
+            isPlatformAdmin: true,
+            isActive: true,
+          })
+          .where(eq(users.id, existingUser.id))
+          .returning()
+      )[0]!
+    : (
+        await db
+          .insert(users)
+          .values({
+            uid: `adm_${crypto.randomBytes(10).toString('hex')}`,
+            email: adminEmail,
+            name: adminName,
+            passwordHash: passHash,
+            isPlatformAdmin: true,
+            isActive: true,
+          })
+          .returning()
+      )[0]!;
+
+  await ensureUserSeeded(adminUser.id, adminUser.email, adminUser.name, {
+    businessName,
+    planId: 'enterprise',
+    billingCycle: 'annual',
+    isPlatformAdmin: true,
+  });
+  console.log(`[Startup Bootstrap] Platform Admin configured from env for ${adminUser.email}`);
 }
 
 const isCliEntry =
