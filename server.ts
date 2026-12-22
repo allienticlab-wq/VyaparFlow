@@ -55,7 +55,9 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 }
 
 async function bootstrapServer() {
-  await runStartupResetAndMasterBootstrap();
+  const bootstrapReady = runStartupResetAndMasterBootstrap().catch((err) => {
+    console.error('[Startup Bootstrap Warning] Reset/bootstrap skipped or deferred:', err);
+  });
 
   const app = express();
   const isProd = process.env['NODE_ENV'] === 'production';
@@ -99,6 +101,11 @@ async function bootstrapServer() {
         timestamp: new Date().toISOString(),
       });
     }
+  });
+
+  app.use('/api', async (_req, _res, next) => {
+    await bootstrapReady;
+    next();
   });
 
   app.use('/api', createApiRouter());

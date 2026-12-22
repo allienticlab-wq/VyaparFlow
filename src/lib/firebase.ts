@@ -88,8 +88,31 @@ async function readJsonSafe<T>(resp: Response): Promise<T | null> {
   }
 }
 
+async function fetchAuthEndpoint(url: string, init: RequestInit): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(url, init);
+      if ((resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      return resp;
+    } catch (err) {
+      lastError = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+    }
+  }
+  throw lastError instanceof Error
+    ? new Error('Server is temporarily unavailable. Please try again in a moment.')
+    : new Error('Unable to reach server. Please try again in a moment.');
+}
+
 export async function activateMasterAccount(payload: MasterActivatePayload): Promise<SessionUser> {
-  const resp = await fetch('/api/auth/master-activate', {
+  const resp = await fetchAuthEndpoint('/api/auth/master-activate', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
@@ -104,7 +127,12 @@ export async function activateMasterAccount(payload: MasterActivatePayload): Pro
     error?: string;
   }>(resp);
   if (!resp.ok || !data?.token || !data?.user) {
-    throw new Error(data?.error || 'Failed to activate Master account');
+    throw new Error(
+      data?.error ||
+        (resp.status >= 500
+          ? 'Server is temporarily unavailable. Please try again in a moment.'
+          : 'Failed to activate Master account'),
+    );
   }
   memorySessionToken = data.token;
   memorySessionUser = {
@@ -155,7 +183,7 @@ export async function updateAccountCredentials(payload: {
 }
 
 export async function loginWithEmailPassword(email: string, password: string): Promise<SessionUser> {
-  const resp = await fetch('/api/auth/login', {
+  const resp = await fetchAuthEndpoint('/api/auth/login', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
@@ -208,7 +236,7 @@ export interface CommercialRegisterPayload {
 }
 
 export async function registerWithEmailPassword(payload: CommercialRegisterPayload): Promise<SessionUser> {
-  const resp = await fetch('/api/auth/register', {
+  const resp = await fetchAuthEndpoint('/api/auth/register', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
@@ -220,7 +248,12 @@ export async function registerWithEmailPassword(payload: CommercialRegisterPaylo
     error?: string;
   }>(resp);
   if (!resp.ok || !data?.token || !data?.user) {
-    throw new Error(data?.error || 'Failed to create account');
+    throw new Error(
+      data?.error ||
+        (resp.status >= 500
+          ? 'Server is temporarily unavailable. Please try again in a moment.'
+          : 'Failed to create account'),
+    );
   }
   memorySessionToken = data.token;
   memorySessionUser = {

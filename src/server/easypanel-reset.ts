@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { db, pool } from '../db/index.ts';
 import {
   auditLogs,
@@ -43,42 +43,63 @@ dotenv.config();
 
 const WIPE_MIGRATION_KEY = 'easypanel_clean_wipe_v2';
 
+const TABLES_IN_DELETE_ORDER = [
+  { name: 'subscription_invoices', table: subscriptionInvoices },
+  { name: 'subscriptions', table: subscriptions },
+  { name: 'org_integrations', table: orgIntegrations },
+  { name: 'audit_logs', table: auditLogs },
+  { name: 'notifications', table: notifications },
+  { name: 'email_jobs', table: emailJobs },
+  { name: 'email_logs', table: emailLogs },
+  { name: 'email_templates', table: emailTemplates },
+  { name: 'share_links', table: shareLinks },
+  { name: 'store_orders', table: storeOrders },
+  { name: 'time_entries', table: timeEntries },
+  { name: 'projects', table: projects },
+  { name: 'expenses', table: expenses },
+  { name: 'purchases', table: purchases },
+  { name: 'credit_debit_notes', table: creditDebitNotes },
+  { name: 'payment_links', table: paymentLinks },
+  { name: 'payments', table: payments },
+  { name: 'recurring_rules', table: recurringRules },
+  { name: 'quotes', table: quotes },
+  { name: 'invoice_items', table: invoiceItems },
+  { name: 'invoices', table: invoices },
+  { name: 'stock_movements', table: stockMovements },
+  { name: 'items', table: items },
+  { name: 'parties', table: parties },
+  { name: 'number_series', table: numberSeries },
+  { name: 'warehouses', table: warehouses },
+  { name: 'branches', table: branches },
+  { name: 'org_members', table: orgMembers },
+  { name: 'organizations', table: organizations },
+  { name: 'users', table: users },
+] as const;
+
 /**
  * Deletes every record across all 30 application tables inside a single transaction
- * in foreign-key-safe child-to-parent order (no TRUNCATE privilege required).
+ * in foreign-key-safe child-to-parent order (uses SAVEPOINT per table so missing
+ * optional tables like 42P01 never abort the wipe transaction).
  */
 export async function wipeAllDatabaseData(): Promise<void> {
   await db.transaction(async (tx) => {
-    await tx.delete(subscriptionInvoices);
-    await tx.delete(subscriptions);
-    await tx.delete(orgIntegrations);
-    await tx.delete(auditLogs);
-    await tx.delete(notifications);
-    await tx.delete(emailJobs);
-    await tx.delete(emailLogs);
-    await tx.delete(emailTemplates);
-    await tx.delete(shareLinks);
-    await tx.delete(storeOrders);
-    await tx.delete(timeEntries);
-    await tx.delete(projects);
-    await tx.delete(expenses);
-    await tx.delete(purchases);
-    await tx.delete(creditDebitNotes);
-    await tx.delete(paymentLinks);
-    await tx.delete(payments);
-    await tx.delete(recurringRules);
-    await tx.delete(quotes);
-    await tx.delete(invoiceItems);
-    await tx.delete(invoices);
-    await tx.delete(stockMovements);
-    await tx.delete(items);
-    await tx.delete(parties);
-    await tx.delete(numberSeries);
-    await tx.delete(warehouses);
-    await tx.delete(branches);
-    await tx.delete(orgMembers);
-    await tx.delete(organizations);
-    await tx.delete(users);
+    for (let i = 0; i < TABLES_IN_DELETE_ORDER.length; i++) {
+      const entry = TABLES_IN_DELETE_ORDER[i]!;
+      const sp = `sp_wipe_${i}`;
+      await tx.execute(sql.raw(`SAVEPOINT ${sp}`));
+      try {
+        await tx.delete(entry.table);
+        await tx.execute(sql.raw(`RELEASE SAVEPOINT ${sp}`));
+      } catch (err) {
+        const pgCode = (err as { code?: string; cause?: { code?: string } })?.code ||
+          (err as { cause?: { code?: string } })?.cause?.code;
+        if (pgCode === '42P01') {
+          await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${sp}`));
+        } else {
+          throw err;
+        }
+      }
+    }
   });
 }
 
@@ -155,57 +176,70 @@ export async function ensureMasterAdminFromEnv(): Promise<{
 }
 
 /**
- * Executed automatically on server startup (local & EasyPanel hosted server):
+ * Executed on server startup (local & EasyPanel hosted server):
  * 1. Runs a one-time full clean wipe ('easypanel_clean_wipe_v2') — or forced wipe
  *    whenever EASYPANEL_RESET_DB=true — removing all legacy admin & demo data.
  * 2. Seeds the single Master Admin account if MASTER_ADMIN_EMAIL & MASTER_ADMIN_PASSWORD are set.
+ * Resilient to cold Postgres startups (3 retries) and restricted DB permissions (42501/42P01).
  */
 export async function runStartupResetAndMasterBootstrap(options?: { forceWipe?: boolean }): Promise<void> {
-  const forceEnv = process.env['EASYPANEL_RESET_DB']?.trim().toLowerCase() === 'true';
-  const forceWipe = Boolean(options?.forceWipe || forceEnv);
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const forceEnv = process.env['EASYPANEL_RESET_DB']?.trim().toLowerCase() === 'true';
+      const forceWipe = Boolean(options?.forceWipe || forceEnv);
 
-  let canTrackInDb = true;
-  let alreadyWiped = false;
+      let canTrackInDb = true;
+      let alreadyWiped = false;
 
-  try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS system_bootstrap_runs (
-        migration_key TEXT PRIMARY KEY,
-        executed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
-    const existingRun = await pool.query<{ migration_key: string }>(
-      'SELECT migration_key FROM system_bootstrap_runs WHERE migration_key = $1 LIMIT 1',
-      [WIPE_MIGRATION_KEY],
-    );
-    alreadyWiped = (existingRun.rowCount ?? 0) > 0;
-  } catch (err) {
-    const pgCode = (err as { code?: string })?.code;
-    if (pgCode === '42501' || pgCode === '42P01') {
-      canTrackInDb = false;
-    } else {
+      try {
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS system_bootstrap_runs (
+            migration_key TEXT PRIMARY KEY,
+            executed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )
+        `);
+        const existingRun = await pool.query<{ migration_key: string }>(
+          'SELECT migration_key FROM system_bootstrap_runs WHERE migration_key = $1 LIMIT 1',
+          [WIPE_MIGRATION_KEY],
+        );
+        alreadyWiped = (existingRun.rowCount ?? 0) > 0;
+      } catch (err) {
+        const pgCode = (err as { code?: string })?.code;
+        if (pgCode === '42501' || pgCode === '42P01') {
+          canTrackInDb = false;
+        } else {
+          throw err;
+        }
+      }
+
+      if (forceWipe || (canTrackInDb && !alreadyWiped)) {
+        await wipeAllDatabaseData();
+        if (canTrackInDb) {
+          await pool.query(
+            `INSERT INTO system_bootstrap_runs (migration_key, executed_at)
+             VALUES ($1, NOW())
+             ON CONFLICT (migration_key) DO UPDATE SET executed_at = NOW()`,
+            [WIPE_MIGRATION_KEY],
+          );
+        }
+        console.log(
+          `[EasyPanel Reset] Database wiped clean (${forceWipe ? 'forced' : 'one-time hosted reset ' + WIPE_MIGRATION_KEY}).`,
+        );
+      }
+
+      const masterResult = await ensureMasterAdminFromEnv();
+      if (masterResult.created && masterResult.email) {
+        console.log(`[Master Bootstrap] Master Admin activated for ${masterResult.email}.`);
+      }
+      return;
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+        continue;
+      }
       throw err;
     }
-  }
-
-  if (forceWipe || (canTrackInDb && !alreadyWiped)) {
-    await wipeAllDatabaseData();
-    if (canTrackInDb) {
-      await pool.query(
-        `INSERT INTO system_bootstrap_runs (migration_key, executed_at)
-         VALUES ($1, NOW())
-         ON CONFLICT (migration_key) DO UPDATE SET executed_at = NOW()`,
-        [WIPE_MIGRATION_KEY],
-      );
-    }
-    console.log(
-      `[EasyPanel Reset] Database wiped clean (${forceWipe ? 'forced' : 'one-time hosted reset ' + WIPE_MIGRATION_KEY}).`,
-    );
-  }
-
-  const masterResult = await ensureMasterAdminFromEnv();
-  if (masterResult.created && masterResult.email) {
-    console.log(`[Master Bootstrap] Master Admin activated for ${masterResult.email}.`);
   }
 }
 
