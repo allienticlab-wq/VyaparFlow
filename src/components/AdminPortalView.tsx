@@ -1104,7 +1104,7 @@ export const AdminPortalView: React.FC<{
             <div>
               <div className="flex items-center gap-2 font-display text-sm font-semibold">
                 <Lock className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-                <span>Master &amp; Account Credentials (Change Email ID &amp; Password)</span>
+                <span>Account Login Credentials (Change Email ID &amp; Password)</span>
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 Update your sign-in Email ID, Password, or both. Leave the new password fields blank to keep your existing password.
@@ -1120,7 +1120,7 @@ export const AdminPortalView: React.FC<{
                     required
                     value={myPwdForm.newEmail}
                     onChange={(e) => setMyPwdForm({ ...myPwdForm, newEmail: e.target.value })}
-                    placeholder="master@yourdomain.in"
+                    placeholder="you@yourdomain.in"
                     className="pl-9"
                   />
                 </div>

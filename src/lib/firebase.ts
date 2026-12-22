@@ -9,7 +9,6 @@ export interface SessionUser {
 export interface SetupStatusResponse {
   setupRequired: boolean;
   adminExists: boolean;
-  masterActivationAvailable?: boolean;
 }
 
 // Active user metadata held in JS memory; persistent auth lives in an HttpOnly cookie set by the server
@@ -68,16 +67,20 @@ export async function restoreSession(): Promise<SessionUser | null> {
 export async function fetchSetupStatus(): Promise<SetupStatusResponse> {
   const resp = await fetch('/api/auth/setup-status', { credentials: 'same-origin' });
   if (!resp.ok) {
-    return { setupRequired: false, adminExists: true, masterActivationAvailable: false };
+    return { setupRequired: false, adminExists: true };
   }
   return (await resp.json()) as SetupStatusResponse;
 }
 
-export interface MasterActivatePayload {
+export interface AdminSetupPayload {
+  name: string;
   email: string;
   password: string;
-  name?: string;
-  businessName?: string;
+  businessName: string;
+  legalName?: string;
+  gstin?: string;
+  city?: string;
+  phone?: string;
 }
 
 async function readJsonSafe<T>(resp: Response): Promise<T | null> {
@@ -111,8 +114,8 @@ async function fetchAuthEndpoint(url: string, init: RequestInit): Promise<Respon
     : new Error('Unable to reach server. Please try again in a moment.');
 }
 
-export async function activateMasterAccount(payload: MasterActivatePayload): Promise<SessionUser> {
-  const resp = await fetchAuthEndpoint('/api/auth/master-activate', {
+export async function setupFirstAdmin(payload: AdminSetupPayload): Promise<SessionUser> {
+  const resp = await fetchAuthEndpoint('/api/auth/setup-admin', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
@@ -131,7 +134,7 @@ export async function activateMasterAccount(payload: MasterActivatePayload): Pro
       data?.error ||
         (resp.status >= 500
           ? 'Server is temporarily unavailable. Please try again in a moment.'
-          : 'Failed to activate Master account'),
+          : 'Failed to create admin account'),
     );
   }
   memorySessionToken = data.token;

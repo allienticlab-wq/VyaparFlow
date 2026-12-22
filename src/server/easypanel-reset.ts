@@ -1,8 +1,7 @@
-import crypto from 'crypto';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { eq, sql } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { db, pool } from '../db/index.ts';
 import {
   auditLogs,
@@ -36,8 +35,6 @@ import {
   users,
   warehouses,
 } from '../db/schema.ts';
-import { hashPassword } from './crypto-utils.ts';
-import { ensureUserSeeded } from './seed.ts';
 
 dotenv.config();
 
@@ -91,7 +88,8 @@ export async function wipeAllDatabaseData(): Promise<void> {
         await tx.delete(entry.table);
         await tx.execute(sql.raw(`RELEASE SAVEPOINT ${sp}`));
       } catch (err) {
-        const pgCode = (err as { code?: string; cause?: { code?: string } })?.code ||
+        const pgCode =
+          (err as { code?: string; cause?: { code?: string } })?.code ||
           (err as { cause?: { code?: string } })?.cause?.code;
         if (pgCode === '42P01') {
           await tx.execute(sql.raw(`ROLLBACK TO SAVEPOINT ${sp}`));
@@ -104,83 +102,10 @@ export async function wipeAllDatabaseData(): Promise<void> {
 }
 
 /**
- * Activates the single Master Admin account when MASTER_ADMIN_EMAIL and
- * MASTER_ADMIN_PASSWORD are configured in environment variables and no Platform Admin exists.
- */
-export async function ensureMasterAdminFromEnv(): Promise<{
-  configured: boolean;
-  created: boolean;
-  email?: string;
-}> {
-  const rawEmail = process.env['MASTER_ADMIN_EMAIL']?.trim().toLowerCase() || '';
-  const rawPassword = process.env['MASTER_ADMIN_PASSWORD'] || '';
-  const masterName = process.env['MASTER_ADMIN_NAME']?.trim() || 'Master Admin';
-  const masterBusiness = process.env['MASTER_BUSINESS_NAME']?.trim() || 'Master Workspace';
-
-  if (!rawEmail || !rawPassword || !rawEmail.includes('@') || rawPassword.length < 6) {
-    return { configured: false, created: false };
-  }
-
-  const existingAdmins = await db
-    .select({ id: users.id, email: users.email })
-    .from(users)
-    .where(eq(users.isPlatformAdmin, true))
-    .limit(1);
-
-  if (existingAdmins.length > 0) {
-    return { configured: true, created: false, email: existingAdmins[0]!.email };
-  }
-
-  const passHash = hashPassword(rawPassword);
-  const [existingUser] = await db.select().from(users).where(eq(users.email, rawEmail)).limit(1);
-
-  let masterRow = existingUser;
-  if (existingUser) {
-    const [updated] = await db
-      .update(users)
-      .set({
-        name: masterName,
-        passwordHash: passHash,
-        isPlatformAdmin: true,
-        isActive: true,
-      })
-      .where(eq(users.id, existingUser.id))
-      .returning();
-    masterRow = updated;
-  } else {
-    const [inserted] = await db
-      .insert(users)
-      .values({
-        uid: `adm_${crypto.randomBytes(10).toString('hex')}`,
-        email: rawEmail,
-        name: masterName,
-        passwordHash: passHash,
-        isPlatformAdmin: true,
-        isActive: true,
-      })
-      .returning();
-    masterRow = inserted;
-  }
-
-  if (masterRow) {
-    await ensureUserSeeded(masterRow.id, masterRow.email, masterRow.name, {
-      businessName: masterBusiness,
-      planId: 'enterprise',
-      billingCycle: 'annual',
-      isPlatformAdmin: true,
-    });
-    return { configured: true, created: true, email: masterRow.email };
-  }
-
-  return { configured: true, created: false };
-}
-
-/**
  * Executed on server startup (local & EasyPanel hosted server):
- * 1. Runs a one-time full clean wipe ('easypanel_clean_wipe_v2') — or forced wipe
- *    whenever EASYPANEL_RESET_DB=true — removing all legacy admin & demo data.
- * 2. Seeds the single Master Admin account if MASTER_ADMIN_EMAIL & MASTER_ADMIN_PASSWORD are set.
- * Resilient to cold Postgres startups (3 retries) and restricted DB permissions (42501/42P01).
+ * Runs a one-time full clean wipe ('easypanel_clean_wipe_v2') — or forced wipe
+ * whenever EASYPANEL_RESET_DB=true — removing all legacy admin & demo data so
+ * fresh installations prompt cleanly for initial Admin creation.
  */
 export async function runStartupResetAndMasterBootstrap(options?: { forceWipe?: boolean }): Promise<void> {
   const maxAttempts = 3;
@@ -228,10 +153,6 @@ export async function runStartupResetAndMasterBootstrap(options?: { forceWipe?: 
         );
       }
 
-      const masterResult = await ensureMasterAdminFromEnv();
-      if (masterResult.created && masterResult.email) {
-        console.log(`[Master Bootstrap] Master Admin activated for ${masterResult.email}.`);
-      }
       return;
     } catch (err) {
       if (attempt < maxAttempts) {

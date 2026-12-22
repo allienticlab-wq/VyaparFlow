@@ -542,7 +542,7 @@ export function createApiRouter(): Router {
     };
   }
 
-  // ---------------- MASTER ACTIVATION & EMAIL/PASSWORD AUTH ----------------
+  // ---------------- FIRST-TIME ADMIN SETUP & EMAIL/PASSWORD AUTH ----------------
   router.get('/auth/setup-status', async (_req, res: Response) => {
     try {
       const admins = await db
@@ -552,35 +552,45 @@ export function createApiRouter(): Router {
         .limit(1);
       const adminExists = admins.length > 0;
       res.json({
-        setupRequired: false,
+        setupRequired: !adminExists,
         adminExists,
-        masterActivationAvailable: !adminExists,
       });
     } catch (err) {
       console.error('Setup status error:', err);
-      res.status(500).json({ error: 'Unable to check activation status' });
+      res.status(500).json({ error: 'Unable to check setup status' });
     }
   });
 
-  router.post('/auth/master-activate', async (req, res: Response) => {
+  router.post('/auth/setup-admin', async (req, res: Response) => {
     const schema = z.object({
-      email: z.string().trim().email('Enter a valid Master Email ID.'),
-      password: z.string().min(6, 'Master Password must be at least 6 characters.'),
-      name: z.string().min(2).optional(),
-      businessName: z.string().min(2).optional(),
+      name: z.string().min(2, 'Full name is required.'),
+      email: z.string().trim().email('Enter a valid Email ID.'),
+      password: z.string().min(6, 'Password must be at least 6 characters.'),
+      businessName: z.string().min(2, 'Business or organization name is required.'),
+      legalName: z.string().optional(),
+      gstin: z.string().optional(),
+      city: z.string().optional(),
+      phone: z.string().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Valid Master Email ID and password (min 6 chars) required' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Valid details and password (min 6 chars) required' });
       return;
+    }
+    if (parsed.data.gstin && parsed.data.gstin.trim()) {
+      const gstCheck = validateGSTIN(parsed.data.gstin.trim());
+      if (!gstCheck.valid) {
+        res.status(400).json({ error: gstCheck.error });
+        return;
+      }
     }
 
     try {
       const normalizedEmail = parsed.data.email.trim().toLowerCase();
-      const masterName = parsed.data.name?.trim() || 'Master Admin';
-      const masterBusiness = parsed.data.businessName?.trim() || 'Master Workspace';
+      const adminName = parsed.data.name.trim();
+      const businessName = parsed.data.businessName.trim();
 
-      const createdMaster = await db.transaction(async (tx) => {
+      const createdAdmin = await db.transaction(async (tx) => {
         const existingAdmins = await tx
           .select({ id: users.id })
           .from(users)
@@ -595,7 +605,7 @@ export function createApiRouter(): Router {
           const [updated] = await tx
             .update(users)
             .set({
-              name: masterName,
+              name: adminName,
               passwordHash: passHash,
               isPlatformAdmin: true,
               isActive: true,
@@ -611,7 +621,7 @@ export function createApiRouter(): Router {
           .values({
             uid,
             email: normalizedEmail,
-            name: masterName,
+            name: adminName,
             passwordHash: passHash,
             isPlatformAdmin: true,
             isActive: true,
@@ -621,39 +631,43 @@ export function createApiRouter(): Router {
         return inserted;
       });
 
-      if (!createdMaster) {
-        res.status(409).json({ error: 'Master account is already activated. Please sign in with your Master ID & Password.' });
+      if (!createdAdmin) {
+        res.status(409).json({ error: 'Admin account is already configured. Please sign in.' });
         return;
       }
 
-      await ensureUserSeeded(createdMaster.id, createdMaster.email, createdMaster.name, {
-        businessName: masterBusiness,
+      await ensureUserSeeded(createdAdmin.id, createdAdmin.email, createdAdmin.name, {
+        businessName,
+        legalName: parsed.data.legalName,
+        gstin: parsed.data.gstin,
+        city: parsed.data.city,
+        phone: parsed.data.phone,
         planId: 'enterprise',
         billingCycle: 'annual',
         isPlatformAdmin: true,
       });
 
       const token = signSessionToken({
-        uid: createdMaster.uid,
-        userId: createdMaster.id,
-        email: createdMaster.email,
-        name: createdMaster.name,
+        uid: createdAdmin.uid,
+        userId: createdAdmin.id,
+        email: createdAdmin.email,
+        name: createdAdmin.name,
       });
 
       setSessionCookie(req, res, token);
       res.status(201).json({
         token,
         user: {
-          id: createdMaster.id,
-          uid: createdMaster.uid,
-          email: createdMaster.email,
-          name: createdMaster.name,
+          id: createdAdmin.id,
+          uid: createdAdmin.uid,
+          email: createdAdmin.email,
+          name: createdAdmin.name,
           isPlatformAdmin: true,
         },
       });
     } catch (err) {
-      console.error('Master activation error:', err);
-      res.status(500).json({ error: 'Failed to activate Master account' });
+      console.error('Admin setup error:', err);
+      res.status(500).json({ error: 'Failed to create admin account' });
     }
   });
 

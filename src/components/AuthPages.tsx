@@ -16,11 +16,11 @@ import {
 import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
-  activateMasterAccount,
   confirmPasswordReset,
   loginWithEmailPassword,
   registerWithEmailPassword,
   requestPasswordReset,
+  setupFirstAdmin,
   type CommercialRegisterPayload,
 } from '../lib/firebase.ts';
 import { buildUpiUri, formatINR, validateGSTIN } from '../shared/gst.ts';
@@ -51,39 +51,57 @@ const BrandHeader: React.FC<{ onBack?: () => void; backLabel?: string }> = ({ on
   </div>
 );
 
-export const MasterActivatePage: React.FC<{
-  onBack: () => void;
+export const AdminSetupPage: React.FC<{
   onComplete: () => void;
-}> = ({ onBack, onComplete }) => {
+}> = ({ onComplete }) => {
+  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [businessName, setBusinessName] = useState('Master Workspace');
+  const [businessName, setBusinessName] = useState('');
+  const [gstin, setGstin] = useState('');
+  const [city, setCity] = useState('Bengaluru');
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  const gstCheck = useMemo(() => (gstin.trim() ? validateGSTIN(gstin.trim()) : null), [gstin]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (name.trim().length < 2) {
+      toast.error('Enter your full name.');
+      return;
+    }
+    if (businessName.trim().length < 2) {
+      toast.error('Enter your business or organization name.');
+      return;
+    }
     if (password.length < 6) {
-      toast.error('Master Password must be at least 6 characters.');
+      toast.error('Password must be at least 6 characters.');
       return;
     }
     if (password !== confirmPassword) {
       toast.error('Passwords do not match.');
       return;
     }
+    if (gstin.trim() && gstCheck && !gstCheck.valid) {
+      toast.error(gstCheck.error || 'Enter a valid 15-character GSTIN or leave blank.');
+      return;
+    }
     setBusy(true);
     try {
-      await activateMasterAccount({
+      await setupFirstAdmin({
+        name: name.trim(),
         email: email.trim(),
         password,
-        name: 'Master Admin',
-        businessName: businessName.trim() || 'Master Workspace',
+        businessName: businessName.trim(),
+        gstin: gstin.trim() ? gstin.trim().toUpperCase() : undefined,
+        city: city.trim() || 'Bengaluru',
       });
-      toast.success('Master account activated. You can change your Email ID & Password anytime in Admin Portal.');
+      toast.success('Admin account created.');
       onComplete();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Master activation failed');
+      toast.error(err instanceof Error ? err.message : 'Admin setup failed');
     } finally {
       setBusy(false);
     }
@@ -91,95 +109,137 @@ export const MasterActivatePage: React.FC<{
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4 sm:p-6">
-      <div className="w-full max-w-md space-y-5">
-        <BrandHeader onBack={onBack} />
+      <div className="w-full max-w-lg space-y-5">
+        <BrandHeader />
         <Card className="p-6 sm:p-8 space-y-5">
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400">
               <ShieldCheck className="h-4 w-4" />
-              <span>One-Time System Master Activation</span>
+              <span>Initial Installation</span>
             </div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Activate Master User ID
+              Create Admin Account
             </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-400">
-              Set your Master Email ID &amp; Password to activate the platform control account. Once activated, you can update your email and password anytime inside the Admin Portal.
-            </p>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Full Name *</label>
+                <div className="relative mt-1">
+                  <User className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                  <Input
+                    required
+                    autoFocus
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="Admin Name"
+                    className="pl-9"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">City</label>
+                <Input
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  placeholder="Bengaluru"
+                  className="mt-1"
+                />
+              </div>
+            </div>
+
             <div>
-              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Master User Email ID *</label>
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Admin Email ID *</label>
               <div className="relative mt-1">
                 <Mail className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
                 <Input
                   type="email"
                   required
-                  autoFocus
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="master@yourdomain.in"
+                  placeholder="you@yourcompany.in"
                   className="pl-9"
                 />
               </div>
             </div>
 
-            <div>
-              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Master Password (min 6 chars) *</label>
-              <div className="relative mt-1">
-                <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                <Input
-                  type={showPassword ? 'text' : 'password'}
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Create Master Password"
-                  className="pl-9 pr-10"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((v) => !v)}
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  className="absolute right-2.5 top-2.5 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                >
-                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Password (min 6 chars) *</label>
+                <div className="relative mt-1">
+                  <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                  <Input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Create password"
+                    className="pl-9 pr-10"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-2.5 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Confirm Password *</label>
+                <div className="relative mt-1">
+                  <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                  <Input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="pl-9"
+                  />
+                </div>
               </div>
             </div>
 
-            <div>
-              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Confirm Master Password *</label>
-              <div className="relative mt-1">
-                <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Organization / Business Name *</label>
+                <div className="relative mt-1">
+                  <Building2 className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
+                  <Input
+                    required
+                    value={businessName}
+                    onChange={(e) => setBusinessName(e.target.value)}
+                    placeholder="Your Company Name"
+                    className="pl-9"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">GSTIN (optional)</label>
                 <Input
-                  type={showPassword ? 'text' : 'password'}
-                  required
-                  minLength={6}
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Re-enter Master Password"
-                  className="pl-9"
+                  maxLength={15}
+                  value={gstin}
+                  onChange={(e) => setGstin(e.target.value.toUpperCase())}
+                  placeholder="29AABCA1234B1Z5"
+                  className="mt-1 font-mono"
                 />
               </div>
             </div>
 
-            <div>
-              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Workspace / Organization Name</label>
-              <div className="relative mt-1">
-                <Building2 className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                <Input
-                  value={businessName}
-                  onChange={(e) => setBusinessName(e.target.value)}
-                  placeholder="Master Workspace"
-                  className="pl-9"
-                />
-              </div>
-            </div>
+            {gstCheck && (
+              <p className={`text-xs font-medium ${gstCheck.valid ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600'}`}>
+                {gstCheck.valid ? `Valid GSTIN · ${gstCheck.stateName} (${gstCheck.stateCode})` : gstCheck.error}
+              </p>
+            )}
 
             <Button type="submit" size="lg" className="w-full" disabled={busy}>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-              <span>{busy ? 'Activating Master ID...' : 'Activate Master & Sign In'}</span>
+              <span>{busy ? 'Creating Admin Account...' : 'Create Admin Account'}</span>
             </Button>
           </form>
         </Card>
@@ -190,19 +250,15 @@ export const MasterActivatePage: React.FC<{
 
 export const UserSignInPage: React.FC<{
   resetToken?: string;
-  masterActivationAvailable?: boolean;
   onClearResetToken?: () => void;
   onBack: () => void;
   onGoToSignup: () => void;
-  onOpenMasterActivate?: () => void;
   onOpenClientPortal?: () => void;
 }> = ({
   resetToken = '',
-  masterActivationAvailable = false,
   onClearResetToken,
   onBack,
   onGoToSignup,
-  onOpenMasterActivate,
   onOpenClientPortal,
 }) => {
   const [mode, setMode] = useState<'signin' | 'forgot' | 'reset'>(resetToken ? 'reset' : 'signin');
@@ -385,18 +441,6 @@ export const UserSignInPage: React.FC<{
                       className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
                     >
                       Open Client Portal
-                    </button>
-                  </p>
-                )}
-                {masterActivationAvailable && onOpenMasterActivate && (
-                  <p>
-                    First-time system administrator?{' '}
-                    <button
-                      type="button"
-                      onClick={onOpenMasterActivate}
-                      className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
-                    >
-                      Activate Master ID &amp; Password
                     </button>
                   </p>
                 )}

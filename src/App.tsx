@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { toast, Toaster } from 'sonner';
 import { AdminPortalView } from './components/AdminPortalView.tsx';
 import { AppShell } from './components/AppShell.tsx';
-import { MasterActivatePage, UserSignInPage, UserSignupPage } from './components/AuthPages.tsx';
+import { AdminSetupPage, UserSignInPage, UserSignupPage } from './components/AuthPages.tsx';
 import { CommercialLandingPage } from './components/CommercialLandingPage.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { InvoiceEditorView } from './components/InvoiceEditorView.tsx';
@@ -115,13 +115,13 @@ const AuthenticatedApp: React.FC<{
 }) => {
   const [sessionUser, setSessionUser] = useState<SessionUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [masterActivationAvailable, setMasterActivationAvailable] = useState<boolean>(false);
+  const [setupRequired, setSetupRequired] = useState<boolean>(false);
+  const [setupChecked, setSetupChecked] = useState<boolean>(false);
   const initialParams = new URLSearchParams(window.location.search);
   const initialResetToken = initialParams.get('resetToken') || '';
-  const initialMasterActivate = initialParams.get('master') === '1';
   const [resetToken, setResetToken] = useState<string>(initialResetToken);
-  const [authPage, setAuthPage] = useState<'landing' | 'signin' | 'signup' | 'master-activate'>(
-    initialResetToken ? 'signin' : initialMasterActivate ? 'master-activate' : 'landing',
+  const [authPage, setAuthPage] = useState<'landing' | 'signin' | 'signup'>(
+    initialResetToken ? 'signin' : 'landing',
   );
   const [signupPrefillEmail, setSignupPrefillEmail] = useState('');
   const [organizations, setOrganizations] = useState<Organization[]>([]);
@@ -154,17 +154,14 @@ const AuthenticatedApp: React.FC<{
       restoreSession().catch(() => null),
       fetchSetupStatus()
         .then((st) => {
-          const available = Boolean(st.masterActivationAvailable ?? !st.adminExists);
-          setMasterActivationAvailable(available);
-          if (!available) {
-            setAuthPage((prev) => (prev === 'master-activate' ? 'signin' : prev));
-          }
+          setSetupRequired(Boolean(st.setupRequired));
         })
         .catch(() => {
-          setMasterActivationAvailable(false);
+          setSetupRequired(false);
         }),
     ]).finally(() => {
       setAuthReady(true);
+      setSetupChecked(true);
     });
     return unsub;
   }, []);
@@ -225,7 +222,7 @@ const AuthenticatedApp: React.FC<{
       setActiveOrgId(0);
       fetchSetupStatus()
         .then((st) => {
-          setMasterActivationAvailable(Boolean(st.masterActivationAvailable ?? !st.adminExists));
+          setSetupRequired(Boolean(st.setupRequired));
         })
         .catch(() => {});
     }
@@ -249,7 +246,7 @@ const AuthenticatedApp: React.FC<{
     loadWorkspace(workspace.organization.id);
   };
 
-  if (!authReady) {
+  if (!authReady || !setupChecked) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
         <div className="w-64">
@@ -260,22 +257,13 @@ const AuthenticatedApp: React.FC<{
   }
 
   if (!sessionUser) {
-    if (authPage === 'master-activate') {
+    if (setupRequired) {
       return (
         <>
           <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
-          <MasterActivatePage
-            onBack={() => {
-              if (window.location.search.includes('master=1')) {
-                window.history.replaceState({}, '', window.location.pathname);
-              }
-              setAuthPage('landing');
-            }}
+          <AdminSetupPage
             onComplete={() => {
-              setMasterActivationAvailable(false);
-              if (window.location.search.includes('master=1')) {
-                window.history.replaceState({}, '', window.location.pathname);
-              }
+              setSetupRequired(false);
               setAuthPage('landing');
             }}
           />
@@ -288,7 +276,6 @@ const AuthenticatedApp: React.FC<{
           <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
           <UserSignInPage
             resetToken={resetToken}
-            masterActivationAvailable={masterActivationAvailable}
             onClearResetToken={() => {
               setResetToken('');
               if (window.location.search.includes('resetToken')) {
@@ -297,7 +284,6 @@ const AuthenticatedApp: React.FC<{
             }}
             onBack={() => setAuthPage('landing')}
             onGoToSignup={() => setAuthPage('signup')}
-            onOpenMasterActivate={() => setAuthPage('master-activate')}
             onOpenClientPortal={onOpenClientPortal}
           />
         </>
