@@ -1,4 +1,4 @@
-import { Building2, Download, Landmark, Plus, QrCode, ShieldCheck, Upload } from 'lucide-react';
+import { Building2, Download, Image as ImageIcon, Landmark, Plus, QrCode, ShieldCheck, Trash2, Upload } from 'lucide-react';
 import React, { useState } from 'react';
 import { toast } from 'sonner';
 import { downloadBlob, exportToCsv } from '../lib/export-utils.ts';
@@ -7,6 +7,7 @@ import { useUpiQrStyle } from '../lib/upi-qr-style.ts';
 import { buildUpiUri, validateGSTIN } from '../shared/gst.ts';
 import type { OrgRole, WorkspaceData } from '../types/app.ts';
 import { GstnSandboxSettingsPanel } from './GstnSandboxSettingsPanel.tsx';
+import { INVOICE_TEMPLATES } from './InvoicePreviewTemplates.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 import { UpiQrCustomizerModal } from './UpiQrCustomizerModal.tsx';
 import {
@@ -164,11 +165,34 @@ export const SettingsView: React.FC<{
       branch: workspace.organization.bankDetails?.branch || '',
     },
     brandColor: workspace.organization.brandColor,
+    logoUrl: workspace.organization.logoUrl || '',
+    invoiceTemplate: workspace.organization.invoiceTemplate || 'modern-blue-banner',
     isComposition: workspace.organization.isComposition,
     eInvoiceEnabled: workspace.organization.eInvoiceEnabled,
     eInvoiceThresholdCr: workspace.organization.eInvoiceThresholdCr,
     signatureName: workspace.organization.signatureName,
   });
+
+  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+      toast.error('Please upload a PNG, JPG, WebP, or GIF image.');
+      return;
+    }
+    if (file.size > 350 * 1024) {
+      toast.error('Logo image must be 350 KB or smaller.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setOrgForm((prev) => ({ ...prev, logoUrl: reader.result as string }));
+        toast.success('Logo loaded — click Save Business Profile to apply it to invoices.');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
 
   const [newOrgForm, setNewOrgForm] = useState({ name: '', legalName: '', gstin: '', city: 'Bengaluru', upiVpa: '' });
   const [branchForm, setBranchForm] = useState({ name: '', gstin: '', city: '', seriesPrefix: 'BR' });
@@ -306,7 +330,21 @@ export const SettingsView: React.FC<{
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="text-xs text-slate-500 dark:text-slate-400">Default Invoice Template</label>
+                <Select
+                  value={orgForm.invoiceTemplate}
+                  onChange={(e) => setOrgForm({ ...orgForm, invoiceTemplate: e.target.value })}
+                  className="mt-1"
+                >
+                  {INVOICE_TEMPLATES.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
               <div>
                 <label className="text-xs text-slate-500 dark:text-slate-400">PDF Brand Accent Color</label>
                 <div className="mt-1 flex items-center gap-2">
@@ -317,6 +355,51 @@ export const SettingsView: React.FC<{
               <div>
                 <label className="text-xs text-slate-500 dark:text-slate-400">Authorised Signatory</label>
                 <Input value={orgForm.signatureName} onChange={(e) => setOrgForm({ ...orgForm, signatureName: e.target.value })} className="mt-1" />
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                {orgForm.logoUrl ? (
+                  <img
+                    src={orgForm.logoUrl}
+                    alt="Business Logo Preview"
+                    className="h-14 w-14 rounded-lg border border-slate-200 bg-white object-contain p-1 dark:border-slate-700"
+                  />
+                ) : (
+                  <div className="flex h-14 w-14 items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white text-slate-400 dark:border-slate-700 dark:bg-slate-900">
+                    <ImageIcon className="h-5 w-5" />
+                  </div>
+                )}
+                <div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white">Invoice Company Logo</div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    PNG, JPG, WebP, or GIF (max 350 KB). Appears automatically on all tax invoice PDFs and share links.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800">
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>{orgForm.logoUrl ? 'Replace Logo' : 'Upload Logo'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    onChange={handleLogoUpload}
+                    className="sr-only"
+                  />
+                </label>
+                {orgForm.logoUrl && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setOrgForm((prev) => ({ ...prev, logoUrl: '' }))}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+                    <span>Remove</span>
+                  </Button>
+                )}
               </div>
             </div>
 

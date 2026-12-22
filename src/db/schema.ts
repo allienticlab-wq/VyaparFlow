@@ -275,10 +275,22 @@ export const invoices = pgTable('invoices', {
       ewbNo?: string;
       ewbDate?: string;
       validUpto?: string;
+      status?: 'active' | 'cancelled';
+      cancelReason?: string;
+      cancelledAt?: string;
+      supplyType?: string;
+      subSupplyType?: string;
+      docType?: string;
+      fromPincode?: string;
+      toPincode?: string;
+      distanceKm?: number;
+      distanceSource?: string;
       transporterName?: string;
       transporterId?: string;
+      transporterDocNo?: string;
+      transporterDocDate?: string;
       vehicleNo?: string;
-      distanceKm?: number;
+      vehicleType?: 'Regular' | 'ODC';
       transportMode?: string;
     } | null>()
     .default(null),

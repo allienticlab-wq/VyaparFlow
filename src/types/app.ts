@@ -273,7 +273,28 @@ export interface InvoiceRecord {
   customFields: Array<{ label: string; value: string }>;
   attachments: Array<{ name: string; size: number; type: string }>;
   eInvoice: { irn?: string; ackNo?: string; ackDate?: string; signedQr?: string; status?: string; cancelReason?: string } | null;
-  eWayBill: { ewbNo?: string; ewbDate?: string; validUpto?: string; transporterName?: string; transporterId?: string; vehicleNo?: string; distanceKm?: number; transportMode?: string } | null;
+  eWayBill: {
+    ewbNo?: string;
+    ewbDate?: string;
+    validUpto?: string;
+    status?: 'active' | 'cancelled';
+    cancelReason?: string;
+    cancelledAt?: string;
+    supplyType?: string;
+    subSupplyType?: string;
+    docType?: string;
+    fromPincode?: string;
+    toPincode?: string;
+    distanceKm?: number;
+    distanceSource?: string;
+    transporterName?: string;
+    transporterId?: string;
+    transporterDocNo?: string;
+    transporterDocDate?: string;
+    vehicleNo?: string;
+    vehicleType?: 'Regular' | 'ODC';
+    transportMode?: string;
+  } | null;
   isFinalized: boolean;
   viewedAt: string | null;
   items: InvoiceItemRow[];
@@ -364,11 +385,13 @@ export interface WorkspaceData {
     status: string;
     issueDate: string;
     dueDate: string;
+    placeOfSupplyCode?: string;
     itcEligible: boolean;
     subtotal: number;
     totalTax: number;
     grandTotal: number;
     amountPaid: number;
+    notes?: string;
   }>;
   expenses: Array<{
     id: number;

@@ -622,7 +622,7 @@ export function buildGstr1ExportFilename(params: {
   gstin?: string | null;
   fp: string;
   scope: 'all' | Gstr1ExportSection;
-  ext: 'xls' | 'csv';
+  ext: 'xls' | 'csv' | 'json';
 }): string {
   const safeGstin = (params.gstin || 'UNREGISTERED').replace(/[^A-Z0-9]/gi, '').toUpperCase() || 'UNREGISTERED';
   const safeFp = (params.fp || 'ALL').replace(/[^A-Z0-9]/gi, '').toUpperCase() || 'ALL';

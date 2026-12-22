@@ -3,6 +3,8 @@ import {
   ArrowRight,
   Building2,
   CheckCircle2,
+  Eye,
+  EyeOff,
   Landmark,
   Loader2,
   Lock,
@@ -24,7 +26,7 @@ import {
 import { buildUpiUri, formatINR, validateGSTIN } from '../shared/gst.ts';
 import { SUBSCRIPTION_PLANS, type BillingCycle, type PlanId } from '../shared/plans.ts';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
-import { Button, Card, CHECKBOX_CLASS, Input } from './ui/primitives.tsx';
+import { Button, Card, Input } from './ui/primitives.tsx';
 
 const BrandHeader: React.FC<{ onBack?: () => void; backLabel?: string }> = ({ onBack, backLabel = 'Back to Home' }) => (
   <div className="flex items-center justify-between gap-4">
@@ -60,6 +62,7 @@ export const AdminSetupPage: React.FC<{
   const [gstin, setGstin] = useState('');
   const [city, setCity] = useState('Bengaluru');
   const [phone, setPhone] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const gstCheck = useMemo(() => (gstin.trim() ? validateGSTIN(gstin.trim()) : null), [gstin]);
@@ -106,13 +109,13 @@ export const AdminSetupPage: React.FC<{
           <div className="space-y-1.5">
             <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400">
               <ShieldCheck className="h-4 w-4" />
-              <span>First-Time Platform Admin Setup</span>
+              <span>First-Time Signup · Platform Admin Creation</span>
             </div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-              Claim your Admin account
+              Create your Admin account
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              This one-time setup creates the Platform Admin login that configures PayU and Zoho Payments for collecting user subscriptions and manages platform settings. Once saved, this screen locks permanently.
+              This workspace starts completely clean with no demo data. The first account signed up is provisioned as the Platform Admin with full organization, billing, and gateway controls.
             </p>
           </div>
 
@@ -122,7 +125,7 @@ export const AdminSetupPage: React.FC<{
                 <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Admin Full Name *</label>
                 <div className="relative mt-1">
                   <User className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                  <Input required value={name} onChange={(e) => setName(e.target.value)} placeholder="Platform Owner" className="pl-9" />
+                  <Input required autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Platform Owner" className="pl-9" />
                 </div>
               </div>
               <div>
@@ -144,14 +147,22 @@ export const AdminSetupPage: React.FC<{
                 <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Password (min 6 chars) *</label>
                 <div className="relative mt-1">
                   <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                  <Input type="password" required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Create strong password" className="pl-9" />
+                  <Input type={showPassword ? 'text' : 'password'} required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Create strong password" className="pl-9 pr-10" />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-2.5 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
                 </div>
               </div>
               <div>
                 <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Confirm Password *</label>
                 <div className="relative mt-1">
                   <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                  <Input type="password" required minLength={6} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Re-enter password" className="pl-9" />
+                  <Input type={showPassword ? 'text' : 'password'} required minLength={6} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Re-enter password" className="pl-9" />
                 </div>
               </div>
             </div>
@@ -161,7 +172,7 @@ export const AdminSetupPage: React.FC<{
                 <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Platform / Company Name *</label>
                 <div className="relative mt-1">
                   <Building2 className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
-                  <Input required value={businessName} onChange={(e) => setBusinessName(e.target.value)} placeholder="Allientic Lab" className="pl-9" />
+                  <Input required value={businessName} onChange={(e) => setBusinessName(e.target.value)} placeholder="Your Company Name" className="pl-9" />
                 </div>
               </div>
               <div>
@@ -188,7 +199,7 @@ export const AdminSetupPage: React.FC<{
 
             <Button type="submit" size="lg" className="w-full" disabled={busy}>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-              <span>{busy ? 'Creating Platform Admin...' : 'Complete Admin Setup & Sign In'}</span>
+              <span>{busy ? 'Creating Platform Admin...' : 'Create Admin Account & Sign In'}</span>
             </Button>
           </form>
         </Card>
@@ -207,6 +218,8 @@ export const UserSignInPage: React.FC<{
   const [mode, setMode] = useState<'signin' | 'forgot' | 'reset'>(resetToken ? 'reset' : 'signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [signInError, setSignInError] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [forgotMessage, setForgotMessage] = useState('');
@@ -214,12 +227,15 @@ export const UserSignInPage: React.FC<{
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSignInError('');
     setBusy(true);
     try {
       await loginWithEmailPassword(email.trim(), password);
       toast.success('Signed in to your workspace');
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Sign in failed');
+      const msg = err instanceof Error ? err.message : 'Sign in failed';
+      setSignInError(msg);
+      toast.error(msg);
     } finally {
       setBusy(false);
     }
@@ -289,8 +305,15 @@ export const UserSignInPage: React.FC<{
                     <Input
                       type="email"
                       required
+                      autoComplete="email"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (signInError) setSignInError('');
+                      }}
                       placeholder="you@yourbusiness.in"
                       className="pl-9"
                     />
@@ -304,6 +327,7 @@ export const UserSignInPage: React.FC<{
                       type="button"
                       onClick={() => {
                         setForgotMessage('');
+                        setSignInError('');
                         setMode('forgot');
                       }}
                       className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
@@ -314,15 +338,36 @@ export const UserSignInPage: React.FC<{
                   <div className="relative mt-1">
                     <Lock className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" />
                     <Input
-                      type="password"
+                      type={showPassword ? 'text' : 'password'}
                       required
+                      autoComplete="current-password"
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (signInError) setSignInError('');
+                      }}
                       placeholder="Enter your password"
-                      className="pl-9"
+                      className="pl-9 pr-10"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-2.5 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
                   </div>
                 </div>
+
+                {signInError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                  >
+                    {signInError}
+                  </div>
+                )}
 
                 <Button type="submit" size="lg" className="w-full" disabled={busy}>
                   {busy && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -500,7 +545,6 @@ export const UserSignupPage: React.FC<{
   const [branch, setBranch] = useState('');
   const [selectedPlan, setSelectedPlan] = useState<PlanId>('free');
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('annual');
-  const [includeDemoData, setIncludeDemoData] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const gstCheck = useMemo(() => (gstin.trim() ? validateGSTIN(gstin.trim()) : null), [gstin]);
@@ -564,7 +608,6 @@ export const UserSignupPage: React.FC<{
         },
         planId: selectedPlan,
         billingCycle,
-        includeDemoData,
       };
       await registerWithEmailPassword(payload);
       toast.success('Account created! Your workspace is ready.');
@@ -827,18 +870,6 @@ export const UserSignupPage: React.FC<{
                   )}
                 </div>
               </div>
-
-              <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={includeDemoData}
-                  onChange={(e) => setIncludeDemoData(e.target.checked)}
-                  className={`${CHECKBOX_CLASS} mt-0.5`}
-                />
-                <span>
-                  <strong className="text-slate-900 dark:text-white">Pre-load sample GST catalog &amp; invoices</strong> — Optional for exploring reports right away. Leave unchecked for a clean production workspace.
-                </span>
-              </label>
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <Button type="button" variant="outline" onClick={() => setStep(1)} disabled={busy}>

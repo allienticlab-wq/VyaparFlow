@@ -34,7 +34,7 @@ import {
 import { ImportExportView, SettingsView } from './components/SettingsAndImportView.tsx';
 import { SubscriptionBillingView } from './components/SubscriptionBillingView.tsx';
 import { Button, Modal, SkeletonRows } from './components/ui/primitives.tsx';
-import { authFetch, fetchSetupStatus, logOut, subscribeAuthState, type SessionUser } from './lib/firebase.ts';
+import { authFetch, fetchSetupStatus, logOut, restoreSession, subscribeAuthState, type SessionUser } from './lib/firebase.ts';
 import type { InvoiceRecord, NavView, Organization, OrgRole, WorkspaceData } from './types/app.ts';
 
 export default function App() {
@@ -146,16 +146,20 @@ const AuthenticatedApp: React.FC<{
   useEffect(() => {
     const unsub = subscribeAuthState((u) => {
       setSessionUser(u);
-      setAuthReady(true);
     });
-    fetchSetupStatus()
-      .then((st) => {
-        setSetupRequired(Boolean(st.setupRequired));
-      })
-      .catch(() => {
-        setSetupRequired(false);
-      })
-      .finally(() => setSetupChecked(true));
+    Promise.all([
+      restoreSession().catch(() => null),
+      fetchSetupStatus()
+        .then((st) => {
+          setSetupRequired(Boolean(st.setupRequired));
+        })
+        .catch(() => {
+          setSetupRequired(false);
+        }),
+    ]).finally(() => {
+      setAuthReady(true);
+      setSetupChecked(true);
+    });
     return unsub;
   }, []);
 
@@ -213,6 +217,9 @@ const AuthenticatedApp: React.FC<{
       setOrganizations([]);
       setWorkspace(null);
       setActiveOrgId(0);
+      fetchSetupStatus()
+        .then((st) => setSetupRequired(Boolean(st.setupRequired)))
+        .catch(() => {});
     }
   }, [sessionUser]);
 
@@ -409,7 +416,9 @@ const AuthenticatedApp: React.FC<{
             {activeView === 'store' && (
               <StoreManagerView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
             )}
-            {activeView === 'reports' && <ReportsView workspace={workspace} />}
+            {activeView === 'reports' && (
+              <ReportsView workspace={workspace} onRefresh={() => loadWorkspace(workspace.organization.id)} />
+            )}
             {activeView === 'notifications' && (
               <NotificationsAndEmailsView
                 workspace={workspace}

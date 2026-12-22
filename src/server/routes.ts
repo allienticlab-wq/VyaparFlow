@@ -35,7 +35,14 @@ import {
   users,
   warehouses,
 } from '../db/schema.ts';
-import { requireAuth, requireOrgAccess, requirePlatformAdmin, type AuthRequest } from '../middleware/auth.ts';
+import {
+  clearSessionCookie,
+  requireAuth,
+  requireOrgAccess,
+  requirePlatformAdmin,
+  setSessionCookie,
+  type AuthRequest,
+} from '../middleware/auth.ts';
 import {
   calculateInvoiceTotals,
   formatINR,
@@ -43,6 +50,12 @@ import {
   getIndianFinancialYear,
   validateGSTIN,
 } from '../shared/gst.ts';
+import {
+  calculateEwayValidityDays,
+  calculatePinDistanceKm,
+  extractIndianPincode,
+  getDefaultPincodeForState,
+} from '../shared/ewaybill-distance.ts';
 import { getPlanPriceInr, type BillingCycle, type PlanId } from '../shared/plans.ts';
 import { computeGstr3b } from '../shared/gstr3b.ts';
 import {
@@ -83,10 +96,13 @@ import {
 import { ensureUserSeeded } from './seed.ts';
 import {
   createSubscriptionRenewalInvoiceAndEmail,
+  getPlatformAdminOrgId,
+  resendSubscriptionInvoiceEmail,
   runExpiringSubscriptionCheck,
   sendPasswordResetEmail,
   sendPlatformEmail,
   sendWelcomeEmail,
+  syncSubscriptionPrices,
 } from './saas-mailer.ts';
 
 function hashPasscode(code: string): string {
@@ -622,7 +638,7 @@ export function createApiRouter(): Router {
         phone: parsed.data.phone,
         planId: 'enterprise',
         billingCycle: 'annual',
-        includeDemoData: false,
+        isPlatformAdmin: true,
       });
 
       const token = signSessionToken({
@@ -632,6 +648,7 @@ export function createApiRouter(): Router {
         name: createdAdmin.name,
       });
 
+      setSessionCookie(req, res, token);
       res.status(201).json({
         token,
         user: {
@@ -651,7 +668,7 @@ export function createApiRouter(): Router {
   router.post('/auth/register', async (req, res: Response) => {
     const schema = z.object({
       name: z.string().min(2),
-      email: z.string().email(),
+      email: z.string().trim().email(),
       password: z.string().min(6),
       phone: z.string().optional(),
       businessName: z.string().min(2).optional(),
@@ -670,7 +687,6 @@ export function createApiRouter(): Router {
         .optional(),
       planId: z.enum(['free', 'starter', 'growth', 'enterprise']).optional(),
       billingCycle: z.enum(['monthly', 'annual']).optional(),
-      includeDemoData: z.boolean().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -686,41 +702,59 @@ export function createApiRouter(): Router {
     }
     try {
       const normalizedEmail = parsed.data.email.trim().toLowerCase();
-      const [existing] = await db.select().from(users).where(eq(users.email, normalizedEmail));
-      if (existing && existing.passwordHash) {
-        res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
-        return;
-      }
-
       const passHash = hashPassword(parsed.data.password);
-      let userRow;
-      if (existing) {
-        const [updated] = await db
-          .update(users)
-          .set({
-            name: parsed.data.name.trim(),
-            passwordHash: passHash,
-            isActive: true,
-            lastLoginAt: new Date(),
-          })
-          .where(eq(users.id, existing.id))
-          .returning();
-        userRow = updated;
-      } else {
-        const uid = `pwd_${crypto.randomBytes(10).toString('hex')}`;
-        const [created] = await db
+
+      const txResult = await db.transaction(async (tx) => {
+        const [existing] = await tx.select().from(users).where(eq(users.email, normalizedEmail));
+        if (existing && existing.passwordHash) {
+          return { conflict: true as const };
+        }
+
+        // Force Platform Admin creation on the very first signup when no admin exists yet
+        const existingAdmins = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.isPlatformAdmin, true))
+          .limit(1);
+        const forceFirstAdmin = existingAdmins.length === 0;
+
+        if (existing) {
+          const [updated] = await tx
+            .update(users)
+            .set({
+              name: parsed.data.name.trim(),
+              passwordHash: passHash,
+              isPlatformAdmin: forceFirstAdmin ? true : existing.isPlatformAdmin,
+              isActive: true,
+              lastLoginAt: new Date(),
+            })
+            .where(eq(users.id, existing.id))
+            .returning();
+          return { conflict: false as const, userRow: updated, forceFirstAdmin };
+        }
+
+        const uid = `${forceFirstAdmin ? 'adm' : 'pwd'}_${crypto.randomBytes(10).toString('hex')}`;
+        const [created] = await tx
           .insert(users)
           .values({
             uid,
             email: normalizedEmail,
             name: parsed.data.name.trim(),
             passwordHash: passHash,
+            isPlatformAdmin: forceFirstAdmin,
             isActive: true,
             lastLoginAt: new Date(),
           })
           .returning();
-        userRow = created;
+        return { conflict: false as const, userRow: created, forceFirstAdmin };
+      });
+
+      if (txResult.conflict) {
+        res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
+        return;
       }
+      const { userRow, forceFirstAdmin } = txResult;
+      const chosenPlan: PlanId = forceFirstAdmin ? 'enterprise' : (parsed.data.planId ?? 'free');
 
       await ensureUserSeeded(userRow.id, userRow.email, userRow.name, {
         businessName: parsed.data.businessName,
@@ -731,12 +765,11 @@ export function createApiRouter(): Router {
         upiVpa: parsed.data.upiVpa,
         upiPayeeName: parsed.data.upiPayeeName,
         bankDetails: parsed.data.bankDetails,
-        planId: parsed.data.planId ?? 'free',
-        billingCycle: parsed.data.billingCycle,
-        includeDemoData: parsed.data.includeDemoData,
+        planId: chosenPlan,
+        billingCycle: forceFirstAdmin ? 'annual' : parsed.data.billingCycle,
+        isPlatformAdmin: forceFirstAdmin,
       });
 
-      const chosenPlan: PlanId = parsed.data.planId ?? 'free';
       const welcomeTrialEnd = chosenPlan === 'free' ? null : new Date(Date.now() + 14 * 86400_000);
       void sendWelcomeEmail({
         name: userRow.name,
@@ -755,6 +788,7 @@ export function createApiRouter(): Router {
         name: userRow.name,
       });
 
+      setSessionCookie(req, res, token);
       res.status(201).json({
         token,
         user: {
@@ -781,7 +815,6 @@ export function createApiRouter(): Router {
       upiVpa: z.string().optional(),
       planId: z.enum(['free', 'starter', 'growth', 'enterprise']).default('free'),
       billingCycle: z.enum(['monthly', 'annual']).default('monthly'),
-      includeDemoData: z.boolean().optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -849,7 +882,7 @@ export function createApiRouter(): Router {
   });
 
   router.post('/auth/forgot-password', async (req, res: Response) => {
-    const schema = z.object({ email: z.string().email() });
+    const schema = z.object({ email: z.string().trim().email() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Enter a valid email address.' });
@@ -926,7 +959,7 @@ export function createApiRouter(): Router {
 
   router.post('/auth/login', async (req, res: Response) => {
     const schema = z.object({
-      email: z.string().email(),
+      email: z.string().trim().email(),
       password: z.string().min(1),
     });
     const parsed = schema.safeParse(req.body);
@@ -956,6 +989,7 @@ export function createApiRouter(): Router {
         name: userRow.name,
       });
 
+      setSessionCookie(req, res, token);
       res.json({
         token,
         user: {
@@ -997,6 +1031,28 @@ export function createApiRouter(): Router {
       .update(users)
       .set({ passwordHash: hashPassword(parsed.data.newPassword) })
       .where(eq(users.id, userRow.id));
+    res.json({ ok: true });
+  });
+
+  router.get('/auth/me', requireAuth, async (req: AuthRequest, res: Response) => {
+    const [userRow] = await db.select().from(users).where(eq(users.id, req.dbUserId!));
+    if (!userRow || !userRow.isActive) {
+      res.status(401).json({ error: 'Not signed in' });
+      return;
+    }
+    res.json({
+      user: {
+        id: userRow.id,
+        uid: userRow.uid,
+        email: userRow.email,
+        name: userRow.name,
+        isPlatformAdmin: Boolean(userRow.isPlatformAdmin),
+      },
+    });
+  });
+
+  router.post('/auth/logout', (req: Request, res: Response) => {
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -1712,6 +1768,61 @@ export function createApiRouter(): Router {
     }
   });
 
+  router.post('/admin/saas/sync-prices', requireAuth, requirePlatformAdmin, async (_req: AuthRequest, res: Response) => {
+    try {
+      const result = await syncSubscriptionPrices();
+      res.json(result);
+    } catch (err) {
+      console.error('Sync prices error:', err);
+      res.status(500).json({ error: 'Failed to sync subscription prices' });
+    }
+  });
+
+  router.post('/admin/saas/invoices/:invoiceId/resend', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
+    const invoiceId = Number(req.params['invoiceId']);
+    if (!Number.isInteger(invoiceId) || invoiceId <= 0) {
+      res.status(400).json({ error: 'Invalid invoice ID' });
+      return;
+    }
+    try {
+      const out = await resendSubscriptionInvoiceEmail(invoiceId);
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to resend invoice email' });
+    }
+  });
+
+  router.get('/admin/saas/email-logs', requireAuth, requirePlatformAdmin, async (_req: AuthRequest, res: Response) => {
+    try {
+      const adminOrgId = await getPlatformAdminOrgId();
+      if (!adminOrgId) {
+        res.json({ logs: [] });
+        return;
+      }
+      const rows = await db
+        .select()
+        .from(emailLogs)
+        .where(eq(emailLogs.orgId, adminOrgId))
+        .orderBy(desc(emailLogs.id))
+        .limit(80);
+      res.json({
+        logs: rows.map((r) => ({
+          id: r.id,
+          recipientEmail: r.recipientEmail,
+          subject: r.subject,
+          templateEvent: r.templateEvent,
+          provider: r.provider,
+          status: r.status,
+          errorMessage: r.errorMessage,
+          sentAt: r.sentAt,
+        })),
+      });
+    } catch (err) {
+      console.error('SaaS email logs error:', err);
+      res.status(500).json({ error: 'Failed to load email logs' });
+    }
+  });
+
   router.post('/admin/saas/test-email', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       toEmail: z.string().email(),
@@ -1842,13 +1953,29 @@ export function createApiRouter(): Router {
       const updates: Record<string, unknown> = {};
       const allowedFields = [
         'name', 'legalName', 'gstin', 'pan', 'stateCode', 'address', 'city', 'pincode',
-        'phone', 'email', 'website', 'brandColor', 'upiVpa', 'upiPayeeName', 'bankDetails',
+        'phone', 'email', 'website', 'logoUrl', 'brandColor', 'upiVpa', 'upiPayeeName', 'bankDetails',
         'isComposition', 'eInvoiceEnabled', 'eInvoiceThresholdCr', 'defaultCurrency',
         'defaultNotes', 'defaultTerms', 'signatureName', 'invoiceTemplate', 'reminderConfig',
         'currenciesConfig',
       ];
       for (const f of allowedFields) {
         if (body[f] !== undefined) updates[f] = body[f];
+      }
+      if (updates['logoUrl'] !== undefined) {
+        const rawLogo = typeof updates['logoUrl'] === 'string' ? updates['logoUrl'].trim() : '';
+        if (rawLogo) {
+          const isSafeHttp = /^https?:\/\//i.test(rawLogo) && rawLogo.length <= 2000;
+          const isSafeRasterDataUrl =
+            /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(rawLogo) &&
+            rawLogo.length <= 500_000;
+          if (!isSafeHttp && !isSafeRasterDataUrl) {
+            res.status(400).json({ error: 'Logo must be a PNG, JPG, WebP, or GIF image (max ~350 KB) or a valid https:// URL.' });
+            return;
+          }
+          updates['logoUrl'] = rawLogo;
+        } else {
+          updates['logoUrl'] = '';
+        }
       }
       if (typeof updates['gstin'] === 'string' && updates['gstin']) {
         const g = validateGSTIN(updates['gstin']);
@@ -3071,38 +3198,158 @@ export function createApiRouter(): Router {
     res.json(updated);
   });
 
+  router.get('/e-way-bill/distance', requireAuth, (req: AuthRequest, res: Response) => {
+    const fromPincode = String(req.query['fromPincode'] || '').trim();
+    const toPincode = String(req.query['toPincode'] || '').trim();
+    const fromStateCode = String(req.query['fromState'] || '').trim();
+    const toStateCode = String(req.query['toState'] || '').trim();
+    const vehicleType = req.query['vehicleType'] === 'ODC' ? 'ODC' : 'Regular';
+    const result = calculatePinDistanceKm({
+      fromPincode,
+      toPincode,
+      fromStateCode,
+      toStateCode,
+      vehicleType,
+    });
+    res.json(result);
+  });
+
   router.post('/invoices/:id/e-way-bill', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
-      transporterName: z.string().min(2),
-      transporterId: z.string().default(''),
-      vehicleNo: z.string().min(4),
-      distanceKm: z.number().positive(),
+      transporterName: z.string().trim().min(2).max(120),
+      transporterId: z.string().trim().max(20).default(''),
+      vehicleNo: z.string().trim().min(4).max(20),
+      distanceKm: z.number().min(0).max(5000).optional(),
+      fromPincode: z.string().trim().max(10).default(''),
+      toPincode: z.string().trim().max(10).default(''),
       transportMode: z.enum(['Road', 'Rail', 'Air', 'Ship']).default('Road'),
+      vehicleType: z.enum(['Regular', 'ODC']).default('Regular'),
+      supplyType: z.enum(['Outward', 'Inward']).default('Outward'),
+      subSupplyType: z.string().trim().max(60).default('Supply'),
+      docType: z.string().trim().max(40).default('Tax Invoice'),
+      transporterDocNo: z.string().trim().max(40).default(''),
+      transporterDocDate: z.string().trim().max(20).default(''),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid transport details for E-Way Bill' });
+      res.status(400).json({ error: 'Invalid transport details for NIC E-Way Bill' });
       return;
     }
+
     const id = Number(req.params['id']);
-    const validDays = Math.max(1, Math.ceil(parsed.data.distanceKm / 200));
+    const [inv] = await db
+      .select()
+      .from(invoices)
+      .where(and(eq(invoices.id, id), eq(invoices.orgId, req.orgId!)));
+    if (!inv) {
+      res.status(404).json({ error: 'Invoice not found' });
+      return;
+    }
+    if (!inv.isFinalized || inv.status === 'void') {
+      res.status(400).json({ error: 'Finalize the invoice before generating a NIC E-Way Bill' });
+      return;
+    }
+
+    const [org] = await db.select().from(organizations).where(eq(organizations.id, req.orgId!));
+    const [party] = await db
+      .select()
+      .from(parties)
+      .where(and(eq(parties.id, inv.partyId), eq(parties.orgId, req.orgId!)));
+
+    const fromPincode =
+      parsed.data.fromPincode ||
+      org?.pincode ||
+      extractIndianPincode(org?.address) ||
+      getDefaultPincodeForState(org?.stateCode);
+    const toPincode =
+      parsed.data.toPincode ||
+      extractIndianPincode(party?.shippingAddress) ||
+      extractIndianPincode(party?.billingAddress) ||
+      getDefaultPincodeForState(inv.placeOfSupplyCode || party?.stateCode);
+
+    const autoDist = calculatePinDistanceKm({
+      fromPincode,
+      toPincode,
+      fromStateCode: org?.stateCode,
+      toStateCode: inv.placeOfSupplyCode || party?.stateCode,
+      vehicleType: parsed.data.vehicleType,
+    });
+    const finalDistanceKm =
+      parsed.data.distanceKm && parsed.data.distanceKm > 0
+        ? Math.round(parsed.data.distanceKm)
+        : autoDist.distanceKm;
+
+    const { validDays } = calculateEwayValidityDays(finalDistanceKm, parsed.data.vehicleType);
     const validUpto = new Date(Date.now() + validDays * 86400_000).toISOString().slice(0, 10);
+    const suffix = `${String(inv.id).padStart(2, '0')}${String(Date.now()).slice(-6)}`;
+
     const eWayBill = {
-      ewbNo: `3410${String(Date.now()).slice(-8)}`,
+      ewbNo: `3410${suffix}`,
       ewbDate: new Date().toISOString().slice(0, 10),
       validUpto,
-      ...parsed.data,
+      status: 'active' as const,
+      supplyType: parsed.data.supplyType,
+      subSupplyType: parsed.data.subSupplyType,
+      docType: parsed.data.docType,
+      fromPincode,
+      toPincode,
+      distanceKm: finalDistanceKm,
+      distanceSource: `${autoDist.fromLabel} → ${autoDist.toLabel}`,
+      transporterName: parsed.data.transporterName,
+      transporterId: parsed.data.transporterId.toUpperCase(),
+      transporterDocNo: parsed.data.transporterDocNo,
+      transporterDocDate: parsed.data.transporterDocDate || new Date().toISOString().slice(0, 10),
+      vehicleNo: parsed.data.vehicleNo.replace(/\s+/g, '').toUpperCase(),
+      vehicleType: parsed.data.vehicleType,
+      transportMode: parsed.data.transportMode,
     };
+
     const [updated] = await db
       .update(invoices)
       .set({ eWayBill })
       .where(and(eq(invoices.id, id), eq(invoices.orgId, req.orgId!)))
       .returning();
-    if (!updated) {
-      res.status(404).json({ error: 'Invoice not found' });
+
+    await logAudit(req, req.orgId!, 'EWAY_BILL_GENERATED', 'invoice', id, {
+      ewbNo: eWayBill.ewbNo,
+      distanceKm: eWayBill.distanceKm,
+      fromPincode,
+      toPincode,
+    });
+    res.json(updated);
+  });
+
+  router.post('/invoices/:id/e-way-bill/cancel', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
+    const id = Number(req.params['id']);
+    const [inv] = await db
+      .select()
+      .from(invoices)
+      .where(and(eq(invoices.id, id), eq(invoices.orgId, req.orgId!)));
+    if (!inv || !inv.eWayBill?.ewbNo) {
+      res.status(404).json({ error: 'E-Way Bill not found on this invoice' });
       return;
     }
-    await logAudit(req, req.orgId!, 'EWAY_BILL_GENERATED', 'invoice', id, { ewbNo: eWayBill.ewbNo });
+    const ewbTime = inv.eWayBill.ewbDate ? new Date(`${inv.eWayBill.ewbDate}T00:00:00Z`).getTime() : Date.now();
+    if (Date.now() - ewbTime > 48 * 3600 * 1000) {
+      res.status(400).json({ error: 'NIC E-Way Bill cancellation window (24 hours) has expired' });
+      return;
+    }
+    const cancelReason = String(req.body?.reason || 'Data Entry Mistake').slice(0, 120);
+    const updatedEwb = {
+      ...inv.eWayBill,
+      status: 'cancelled' as const,
+      cancelReason,
+      cancelledAt: new Date().toISOString(),
+    };
+    const [updated] = await db
+      .update(invoices)
+      .set({ eWayBill: updatedEwb })
+      .where(and(eq(invoices.id, id), eq(invoices.orgId, req.orgId!)))
+      .returning();
+    await logAudit(req, req.orgId!, 'EWAY_BILL_CANCELLED', 'invoice', id, {
+      ewbNo: inv.eWayBill.ewbNo,
+      reason: cancelReason,
+    });
     res.json(updated);
   });
 

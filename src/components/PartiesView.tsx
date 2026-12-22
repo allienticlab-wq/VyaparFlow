@@ -1,8 +1,30 @@
-import { CheckCircle2, Copy, ExternalLink, KeyRound, Lock, Mail, Plus, RefreshCw, Search, ShieldAlert } from 'lucide-react';
-import React, { useState } from 'react';
+import {
+  CheckCircle2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileDown,
+  KeyRound,
+  Lock,
+  Mail,
+  Plus,
+  Printer,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+} from 'lucide-react';
+import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
+import { downloadPartyLedgerPdf } from '../lib/ledger-pdf.ts';
 import { formatINR, getStateByCode, INDIAN_STATES, validateGSTIN } from '../shared/gst.ts';
+import {
+  buildLedgerFilename,
+  buildPartyLedgerCsv,
+  buildPartyLedgerStatement,
+  formatLedgerDate,
+  getCurrentIndianFYRange,
+} from '../shared/party-ledger.ts';
 import type { Party, WorkspaceData } from '../types/app.ts';
 import {
   Button,
@@ -26,6 +48,9 @@ export const PartiesView: React.FC<{
   const [search, setSearch] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [ledgerParty, setLedgerParty] = useState<Party | null>(null);
+  const [ledgerDateFrom, setLedgerDateFrom] = useState('');
+  const [ledgerDateTo, setLedgerDateTo] = useState('');
+  const [exportingPartyId, setExportingPartyId] = useState<number | null>(null);
   const [portalParty, setPortalParty] = useState<Party | null>(null);
   const [portalPin, setPortalPin] = useState('');
   const [portalBusy, setPortalBusy] = useState(false);
@@ -127,6 +152,76 @@ export const PartiesView: React.FC<{
       .filter((i) => i.partyId === party.id && i.status !== 'void' && i.status !== 'draft')
       .reduce((s, i) => s + i.balanceDue, 0);
     return party.openingBalance + invDue;
+  };
+
+  const activeLedgerStatement = useMemo(() => {
+    if (!ledgerParty) return null;
+    return buildPartyLedgerStatement({
+      party: ledgerParty,
+      invoices: workspace.invoices,
+      payments: workspace.payments,
+      creditDebitNotes: workspace.creditDebitNotes,
+      purchases: workspace.purchases,
+      dateFrom: ledgerDateFrom,
+      dateTo: ledgerDateTo,
+    });
+  }, [ledgerParty, workspace.invoices, workspace.payments, workspace.creditDebitNotes, workspace.purchases, ledgerDateFrom, ledgerDateTo]);
+
+  const handleExportLedgerPdf = async (party: Party, dateFrom = '', dateTo = '') => {
+    setExportingPartyId(party.id);
+    try {
+      const statement = buildPartyLedgerStatement({
+        party,
+        invoices: workspace.invoices,
+        payments: workspace.payments,
+        creditDebitNotes: workspace.creditDebitNotes,
+        purchases: workspace.purchases,
+        dateFrom,
+        dateTo,
+      });
+      const filename = await downloadPartyLedgerPdf(workspace.organization, statement);
+      toast.success(`Exported ${filename}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to generate ledger PDF');
+    } finally {
+      setExportingPartyId(null);
+    }
+  };
+
+  const handleExportLedgerCsv = () => {
+    if (!activeLedgerStatement) return;
+    const csv = buildPartyLedgerCsv(activeLedgerStatement);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = buildLedgerFilename(
+      activeLedgerStatement.party,
+      activeLedgerStatement.dateFrom,
+      activeLedgerStatement.dateTo,
+      'csv',
+    );
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.success('Account ledger CSV downloaded');
+  };
+
+  const applyLedgerPreset = (preset: 'all' | 'fy' | '30d') => {
+    if (preset === 'all') {
+      setLedgerDateFrom('');
+      setLedgerDateTo('');
+      return;
+    }
+    if (preset === 'fy') {
+      const fy = getCurrentIndianFYRange();
+      setLedgerDateFrom(fy.from);
+      setLedgerDateTo(fy.to);
+      return;
+    }
+    const today = new Date();
+    const past = new Date(today.getTime() - 30 * 86_400_000);
+    setLedgerDateFrom(past.toISOString().slice(0, 10));
+    setLedgerDateTo(today.toISOString().slice(0, 10));
   };
 
   const updatePortalSecurity = async (
@@ -257,8 +352,26 @@ export const PartiesView: React.FC<{
                       </td>
                       <td className="px-5 py-3.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1 whitespace-nowrap">
-                          <Button size="sm" variant="ghost" onClick={() => setLedgerParty(p)}>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              setLedgerParty(p);
+                              setLedgerDateFrom('');
+                              setLedgerDateTo('');
+                            }}
+                          >
                             Ledger
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={exportingPartyId === p.id}
+                            onClick={() => handleExportLedgerPdf(p)}
+                            title="Export Branded Ledger PDF"
+                          >
+                            <FileDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                            <span>{exportingPartyId === p.id ? '...' : 'PDF'}</span>
                           </Button>
                           <Button
                             size="sm"
@@ -442,57 +555,234 @@ export const PartiesView: React.FC<{
         open={Boolean(ledgerParty)}
         onOpenChange={(o) => !o && setLedgerParty(null)}
         title={`Account Statement — ${ledgerParty?.companyName || ledgerParty?.name || ''}`}
-        maxWidth="max-w-2xl"
+        description="Chronological party ledger with invoices, credit/debit notes, payments, and running balance."
+        maxWidth="max-w-4xl"
       >
-        {ledgerParty && (
+        {ledgerParty && activeLedgerStatement && (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300">
-              <div>
-                GSTIN: <span className="font-mono font-semibold text-slate-900 dark:text-white">{ledgerParty.gstin || 'Unregistered'}</span> · Opening Balance: <span className="font-mono tabular-nums">{formatINR(ledgerParty.openingBalance)}</span>
+            {/* Organizational Branding Preview Strip */}
+            <div
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/60"
+              style={{ borderTopWidth: '3px', borderTopColor: workspace.organization.brandColor || '#4f46e5' }}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                {workspace.organization.logoUrl ? (
+                  <img
+                    src={workspace.organization.logoUrl}
+                    alt={workspace.organization.name}
+                    className="h-10 w-10 rounded-lg border border-slate-200 bg-white object-contain p-0.5 dark:border-slate-700"
+                  />
+                ) : (
+                  <div
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-xs font-bold text-white"
+                    style={{ backgroundColor: workspace.organization.brandColor || '#4f46e5' }}
+                  >
+                    {(workspace.organization.legalName || workspace.organization.name || 'VF')
+                      .trim()
+                      .split(/\s+/)
+                      .slice(0, 2)
+                      .map((w) => w[0] || '')
+                      .join('')
+                      .toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                    {workspace.organization.legalName || workspace.organization.name}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    GSTIN: <span className="font-mono font-medium text-slate-700 dark:text-slate-300">{workspace.organization.gstin || 'Not Set'}</span>
+                    {' · '}Statement For: <span className="font-medium text-slate-700 dark:text-slate-300">{ledgerParty.companyName || ledgerParty.name}</span>
+                    {ledgerParty.gstin ? ` (${ledgerParty.gstin})` : ''}
+                  </div>
+                </div>
               </div>
-              <Button size="sm" variant="outline" onClick={() => window.print()}>
-                Print Statement
-              </Button>
+              <div className="flex flex-wrap items-center gap-2 no-print">
+                <Button size="sm" variant="outline" onClick={handleExportLedgerCsv}>
+                  <Download className="h-3.5 w-3.5" />
+                  <span>CSV</span>
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => window.print()}>
+                  <Printer className="h-3.5 w-3.5" />
+                  <span>Print</span>
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={exportingPartyId === ledgerParty.id}
+                  onClick={() => handleExportLedgerPdf(ledgerParty, ledgerDateFrom, ledgerDateTo)}
+                >
+                  <FileDown className="h-3.5 w-3.5" />
+                  <span>{exportingPartyId === ledgerParty.id ? 'Generating PDF...' : 'Export Branded PDF'}</span>
+                </Button>
+              </div>
             </div>
-            <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+
+            {/* Period Filter Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-2 no-print">
+              <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => applyLedgerPreset('all')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                    !ledgerDateFrom && !ledgerDateTo
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                  }`}
+                >
+                  All Dates
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyLedgerPreset('fy')}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:text-white"
+                >
+                  This FY
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyLedgerPreset('30d')}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:text-white"
+                >
+                  Last 30d
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <label className="flex items-center gap-1.5">
+                  <span>From</span>
+                  <Input
+                    type="date"
+                    value={ledgerDateFrom}
+                    onChange={(e) => setLedgerDateFrom(e.target.value)}
+                    className="h-8 w-36 text-xs"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <span>To</span>
+                  <Input
+                    type="date"
+                    value={ledgerDateTo}
+                    onChange={(e) => setLedgerDateTo(e.target.value)}
+                    className="h-8 w-36 text-xs"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Summary KPI Row */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Opening Balance</div>
+                <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-white">
+                  {formatINR(Math.abs(activeLedgerStatement.openingBalance))}{' '}
+                  <span className="text-[10px] font-normal text-slate-500">
+                    {activeLedgerStatement.openingBalance >= 0 ? 'Dr' : 'Cr'}
+                  </span>
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Total Debits (Billed)</div>
+                <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-white">
+                  {formatINR(activeLedgerStatement.totalDebits)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Total Credits (Settled)</div>
+                <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {formatINR(activeLedgerStatement.totalCredits)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 dark:border-indigo-900/50 dark:bg-indigo-950/30">
+                <div className="text-[11px] font-medium text-indigo-700 dark:text-indigo-300">Closing Balance</div>
+                <div className="mt-1 font-mono text-sm font-bold tabular-nums text-indigo-900 dark:text-indigo-100">
+                  {formatINR(Math.abs(activeLedgerStatement.closingBalance))}{' '}
+                  <span className="text-[10px] font-semibold">
+                    {activeLedgerStatement.closingBalance > 0
+                      ? 'Dr'
+                      : activeLedgerStatement.closingBalance < 0
+                        ? 'Cr'
+                        : ''}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Overdue Aging Summary Bar (if open invoices exist) */}
+            {activeLedgerStatement.aging.current + activeLedgerStatement.aging.totalOverdue > 0 && (
+              <div className="grid grid-cols-5 divide-x divide-slate-200 rounded-xl border border-slate-200 bg-slate-50/60 py-2 text-center dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/40">
+                {[
+                  { label: 'Current', val: activeLedgerStatement.aging.current, alert: false },
+                  { label: '1–30d', val: activeLedgerStatement.aging.days1to30, alert: activeLedgerStatement.aging.days1to30 > 0 },
+                  { label: '31–60d', val: activeLedgerStatement.aging.days31to60, alert: activeLedgerStatement.aging.days31to60 > 0 },
+                  { label: '61–90d', val: activeLedgerStatement.aging.days61to90, alert: activeLedgerStatement.aging.days61to90 > 0 },
+                  { label: '90+d', val: activeLedgerStatement.aging.days90Plus, alert: activeLedgerStatement.aging.days90Plus > 0 },
+                ].map((b) => (
+                  <div key={b.label} className="px-2">
+                    <div className="text-[10px] font-medium uppercase tracking-wide text-slate-500">{b.label}</div>
+                    <div className={`mt-0.5 font-mono text-xs font-semibold tabular-nums ${b.alert ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-200'}`}>
+                      {formatINR(b.val)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Ledger Table */}
+            <div className="max-h-96 overflow-auto rounded-xl border border-slate-200 dark:border-slate-800">
               <table className="w-full text-left text-xs">
-                <thead>
+                <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900">
                   <tr className={TABLE_HEAD_ROW}>
-                    <th className="px-4 py-2.5 font-medium whitespace-nowrap">Date</th>
-                    <th className="px-4 py-2.5 font-medium">Document</th>
-                    <th className="px-4 py-2.5 font-medium text-right whitespace-nowrap">Debit (Billed)</th>
-                    <th className="px-4 py-2.5 font-medium text-right whitespace-nowrap">Credit (Paid)</th>
+                    <th className="px-3.5 py-2.5 font-medium whitespace-nowrap">Date</th>
+                    <th className="px-3.5 py-2.5 font-medium whitespace-nowrap">Type</th>
+                    <th className="px-3.5 py-2.5 font-medium">Particulars</th>
+                    <th className="px-3.5 py-2.5 font-medium whitespace-nowrap">Reference</th>
+                    <th className="px-3.5 py-2.5 font-medium text-right whitespace-nowrap">Debit</th>
+                    <th className="px-3.5 py-2.5 font-medium text-right whitespace-nowrap">Credit</th>
+                    <th className="px-3.5 py-2.5 font-medium text-right whitespace-nowrap">Running Bal</th>
                   </tr>
                 </thead>
                 <tbody className={`${TABLE_BODY} font-mono tabular-nums`}>
-                  {workspace.invoices
-                    .filter((i) => i.partyId === ledgerParty.id && i.status !== 'draft')
-                    .map((inv) => (
-                      <tr key={`inv-${inv.id}`} className={TABLE_ROW}>
-                        <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">{inv.issueDate}</td>
-                        <td className="px-4 py-2.5 font-sans text-slate-900 dark:text-slate-100">{inv.invoiceNumber}</td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">{formatINR(inv.grandTotal)}</td>
-                        <td className="px-4 py-2.5 text-right text-slate-400">—</td>
-                      </tr>
-                    ))}
-                  {workspace.payments
-                    .filter((p) => p.partyId === ledgerParty.id && p.status === 'completed')
-                    .map((pay) => (
-                      <tr key={`pay-${pay.id}`} className={TABLE_ROW}>
-                        <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">{pay.paymentDate}</td>
-                        <td className="px-4 py-2.5 font-sans text-slate-900 dark:text-slate-100">{pay.paymentNumber} ({pay.mode.toUpperCase()})</td>
-                        <td className="px-4 py-2.5 text-right text-slate-400">—</td>
-                        <td className="px-4 py-2.5 text-right text-emerald-600 dark:text-emerald-400 whitespace-nowrap">{formatINR(pay.amount)}</td>
-                      </tr>
-                    ))}
-                  {workspace.invoices.filter((i) => i.partyId === ledgerParty.id && i.status !== 'draft').length === 0 &&
-                    workspace.payments.filter((p) => p.partyId === ledgerParty.id && p.status === 'completed').length === 0 && (
-                      <tr>
-                        <td colSpan={4} className="px-4 py-6 text-center font-sans text-slate-500 dark:text-slate-400">
-                          No posted invoices or settled payments for this party yet.
-                        </td>
-                      </tr>
-                    )}
+                  {activeLedgerStatement.rows.map((row) => (
+                    <tr
+                      key={row.id}
+                      className={
+                        row.type === 'opening'
+                          ? 'bg-slate-50/80 font-semibold dark:bg-slate-900/70'
+                          : TABLE_ROW
+                      }
+                    >
+                      <td className="px-3.5 py-2.5 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {row.date === '—' ? '—' : formatLedgerDate(row.date)}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-sans text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {row.typeLabel}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-sans text-slate-900 dark:text-slate-100">
+                        {row.particulars}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-sans text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {row.reference || '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
+                        {row.debit > 0 ? formatINR(row.debit) : '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                        {row.credit > 0 ? formatINR(row.credit) : '—'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                        {formatINR(Math.abs(row.balance))}{' '}
+                        <span className="text-[10px] font-normal text-slate-500">
+                          {row.balance > 0 ? 'Dr' : row.balance < 0 ? 'Cr' : ''}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                  {activeLedgerStatement.entryCount === 0 && (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-6 text-center font-sans text-slate-500 dark:text-slate-400">
+                        No transactions recorded in this date range.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>

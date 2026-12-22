@@ -7,6 +7,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileDown,
   FileText,
   KeyRound,
   Landmark,
@@ -25,7 +26,13 @@ import {
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
+import { downloadPartyLedgerPdf } from '../lib/ledger-pdf.ts';
 import { amountInWordsINR, buildUpiUri, formatINR } from '../shared/gst.ts';
+import {
+  buildLedgerFilename,
+  buildPartyLedgerCsv,
+  buildPartyLedgerStatement,
+} from '../shared/party-ledger.ts';
 import type { InvoiceRecord, Organization, Party, WorkspaceData } from '../types/app.ts';
 import { InvoicePreviewSheet } from './InvoicePreviewTemplates.tsx';
 import { PaymentSdkCheckoutModal, type PaymentSdkSession } from './PaymentSdkCheckoutModal.tsx';
@@ -485,6 +492,9 @@ const CustomerPortalWorkspace: React.FC<{
   const [invFilter, setInvFilter] = useState<'all' | 'unpaid' | 'paid' | 'overdue'>('all');
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceRecord | null>(null);
   const [receiptPayment, setReceiptPayment] = useState<WorkspaceData['payments'][0] | null>(null);
+  const [stmtDateFrom, setStmtDateFrom] = useState('');
+  const [stmtDateTo, setStmtDateTo] = useState('');
+  const [exportingStmtPdf, setExportingStmtPdf] = useState(false);
 
   const [commentsByQuote, setCommentsByQuote] = useState<Record<number, string>>({});
   const [busyQuoteId, setBusyQuoteId] = useState<number | null>(null);
@@ -667,104 +677,41 @@ const CustomerPortalWorkspace: React.FC<{
     return map;
   }, [data?.invoices]);
 
-  const statementRows = useMemo(() => {
-    if (!data) return [];
-    type RawEntry = {
-      id: string;
-      date: string;
-      label: string;
-      reference: string;
-      debit: number;
-      credit: number;
-    };
-    const entries: RawEntry[] = [];
-    for (const inv of data.invoices) {
-      if (inv.status === 'void') continue;
-      entries.push({
-        id: `inv-${inv.id}`,
-        date: inv.issueDate,
-        label: `Tax Invoice ${inv.invoiceNumber}`,
-        reference: inv.status.toUpperCase(),
-        debit: inv.grandTotal,
-        credit: 0,
-      });
-    }
-    for (const note of data.creditDebitNotes) {
-      if (note.kind === 'credit_note') {
-        entries.push({
-          id: `note-${note.id}`,
-          date: note.issueDate,
-          label: `Credit Note ${note.noteNumber}`,
-          reference: note.reason || 'Adjustment',
-          debit: 0,
-          credit: note.grandTotal,
-        });
-      } else {
-        entries.push({
-          id: `note-${note.id}`,
-          date: note.issueDate,
-          label: `Debit Note ${note.noteNumber}`,
-          reference: note.reason || 'Adjustment',
-          debit: note.grandTotal,
-          credit: 0,
-        });
-      }
-    }
-    for (const pay of data.payments) {
-      if (pay.status !== 'completed') continue;
-      const linked = pay.invoiceId ? invoiceMap.get(pay.invoiceId)?.invoiceNumber : null;
-      entries.push({
-        id: `pay-${pay.id}`,
-        date: pay.paymentDate,
-        label: `Payment ${pay.paymentNumber}${linked ? ` · ${linked}` : ''}`,
-        reference: `${pay.mode.toUpperCase()}${pay.reference ? ` · ${pay.reference}` : ''}`,
-        debit: 0,
-        credit: pay.amount + (pay.tdsDeducted || 0),
-      });
-    }
-    entries.sort((a, b) => a.date.localeCompare(b.date));
-
-    let running = data.party.openingBalance || 0;
-    const rows: Array<RawEntry & { balance: number }> = [
-      {
-        id: 'opening',
-        date: '—',
-        label: 'Opening Balance',
-        reference: 'Brought forward',
-        debit: running > 0 ? running : 0,
-        credit: running < 0 ? Math.abs(running) : 0,
-        balance: running,
-      },
-    ];
-    for (const e of entries) {
-      running = Math.round((running + e.debit - e.credit) * 100) / 100;
-      rows.push({ ...e, balance: running });
-    }
-    return rows;
-  }, [data, invoiceMap]);
+  const statementData = useMemo(() => {
+    if (!data) return null;
+    return buildPartyLedgerStatement({
+      party: data.party,
+      invoices: data.invoices,
+      payments: data.payments,
+      creditDebitNotes: data.creditDebitNotes,
+      dateFrom: stmtDateFrom,
+      dateTo: stmtDateTo,
+    });
+  }, [data, stmtDateFrom, stmtDateTo]);
 
   const exportStatementCsv = () => {
-    if (!data) return;
-    const lines = [
-      ['Date', 'Document / Particulars', 'Reference', 'Debit (INR)', 'Credit (INR)', 'Balance (INR)'].join(','),
-      ...statementRows.map((r) =>
-        [
-          `"${r.date}"`,
-          `"${r.label.replace(/"/g, '""')}"`,
-          `"${r.reference.replace(/"/g, '""')}"`,
-          r.debit.toFixed(2),
-          r.credit.toFixed(2),
-          r.balance.toFixed(2),
-        ].join(','),
-      ),
-    ];
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    if (!statementData) return;
+    const csv = buildPartyLedgerCsv(statementData);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `statement-${(data.party.companyName || data.party.name).toLowerCase().replace(/[^a-z0-9]+/g, '-')}.csv`;
+    a.download = buildLedgerFilename(statementData.party, statementData.dateFrom, statementData.dateTo, 'csv');
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const exportStatementPdf = async () => {
+    if (!data || !statementData) return;
+    setExportingStmtPdf(true);
+    try {
+      const filename = await downloadPartyLedgerPdf(data.organization, statementData);
+      toast.success(`Downloaded ${filename}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to export PDF statement');
+    } finally {
+      setExportingStmtPdf(false);
+    }
   };
 
   if (requiresPasscode) {
@@ -1329,7 +1276,7 @@ const CustomerPortalWorkspace: React.FC<{
         )}
 
         {/* ACCOUNT STATEMENT TAB */}
-        {activeTab === 'statement' && (
+        {activeTab === 'statement' && statementData && (
           <Card className="overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4 dark:border-slate-800">
               <div>
@@ -1339,13 +1286,31 @@ const CustomerPortalWorkspace: React.FC<{
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 no-print">
+                <Input
+                  type="date"
+                  value={stmtDateFrom}
+                  onChange={(e) => setStmtDateFrom(e.target.value)}
+                  className="h-8 w-36 text-xs"
+                  aria-label="Statement start date"
+                />
+                <Input
+                  type="date"
+                  value={stmtDateTo}
+                  onChange={(e) => setStmtDateTo(e.target.value)}
+                  className="h-8 w-36 text-xs"
+                  aria-label="Statement end date"
+                />
                 <Button size="sm" variant="outline" onClick={exportStatementCsv}>
                   <Download className="h-3.5 w-3.5" />
                   <span>Export CSV</span>
                 </Button>
+                <Button size="sm" disabled={exportingStmtPdf} onClick={exportStatementPdf}>
+                  <FileDown className="h-3.5 w-3.5" />
+                  <span>{exportingStmtPdf ? 'Exporting...' : 'Download PDF'}</span>
+                </Button>
                 <Button size="sm" variant="outline" onClick={() => window.print()}>
                   <Printer className="h-3.5 w-3.5" />
-                  <span>Print / PDF</span>
+                  <span>Print</span>
                 </Button>
               </div>
             </div>
@@ -1354,6 +1319,7 @@ const CustomerPortalWorkspace: React.FC<{
                 <thead>
                   <tr className={TABLE_HEAD_ROW}>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">Date</th>
+                    <th className="px-5 py-3 font-medium whitespace-nowrap">Type</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">Particulars</th>
                     <th className="px-5 py-3 font-medium whitespace-nowrap">Reference</th>
                     <th className="px-5 py-3 font-medium text-right whitespace-nowrap">Debit (Billed)</th>
@@ -1362,10 +1328,11 @@ const CustomerPortalWorkspace: React.FC<{
                   </tr>
                 </thead>
                 <tbody className={TABLE_BODY}>
-                  {statementRows.map((row) => (
+                  {statementData.rows.map((row) => (
                     <tr key={row.id} className={TABLE_ROW}>
                       <td className="px-5 py-3 font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">{row.date}</td>
-                      <td className="px-5 py-3 text-xs font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap">{row.label}</td>
+                      <td className="px-5 py-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">{row.typeLabel}</td>
+                      <td className="px-5 py-3 text-xs font-medium text-slate-800 dark:text-slate-200 whitespace-nowrap">{row.particulars}</td>
                       <td className="px-5 py-3 font-mono text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">{row.reference}</td>
                       <td className="px-5 py-3 text-right font-mono tabular-nums text-xs whitespace-nowrap">
                         {row.debit > 0 ? formatINR(row.debit) : '—'}
@@ -1374,7 +1341,7 @@ const CustomerPortalWorkspace: React.FC<{
                         {row.credit > 0 ? formatINR(row.credit) : '—'}
                       </td>
                       <td className="px-5 py-3 text-right font-mono tabular-nums text-xs font-semibold whitespace-nowrap">
-                        {formatINR(row.balance)}
+                        {formatINR(Math.abs(row.balance))} {row.balance > 0 ? 'Dr' : row.balance < 0 ? 'Cr' : ''}
                       </td>
                     </tr>
                   ))}

@@ -116,7 +116,7 @@ const SAMPLE_ORG: Organization = {
   defaultNotes: 'Thank you for your business. Pay directly using the UPI QR or bank details above.',
   defaultTerms: 'Payment due within 15 days from invoice date.',
   signatureName: 'Authorized Signatory',
-  invoiceTemplate: 'indigo-executive',
+  invoiceTemplate: 'modern-blue-banner',
   reminderConfig: { enabled: true, offsets: [-3, 0, 7], quietHoursStart: 21, quietHoursEnd: 8, maxPerMinute: 30 },
   currenciesConfig: [{ code: 'INR', symbol: '₹', rateToInr: 1 }],
 };
@@ -171,7 +171,7 @@ export const CommercialLandingPage: React.FC<{
   const [simUpiId, setSimUpiId] = useState('yourshop@okicici');
 
   // Interactive Invoice Template Studio
-  const [previewTemplateId, setPreviewTemplateId] = useState<string>('indigo-executive');
+  const [previewTemplateId, setPreviewTemplateId] = useState<string>('modern-blue-banner');
   const [previewInterState, setPreviewInterState] = useState(false);
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
   const [legalModal, setLegalModal] = useState<LegalModalKey>(null);
@@ -199,7 +199,7 @@ export const CommercialLandingPage: React.FC<{
     const sgst = simInterState ? 0 : Math.round((totalTax - cgst) * 100) / 100;
     const igst = simInterState ? totalTax : 0;
     const safeVpa = (simUpiId.trim() || 'merchant@upi').replace(/\s+/g, '');
-    const upiUri = `upi://pay?pa=${encodeURIComponent(safeVpa)}&pn=${encodeURIComponent('VyaparFlow Demo')}&am=${grandTotal.toFixed(2)}&cu=INR&tn=${encodeURIComponent('GST Invoice')}`;
+    const upiUri = `upi://pay?pa=${encodeURIComponent(safeVpa)}&pn=${encodeURIComponent('VyaparFlow Business')}&am=${grandTotal.toFixed(2)}&cu=INR&tn=${encodeURIComponent('GST Invoice')}`;
     return { taxable, totalTax, grandTotal, cgst, sgst, igst, upiUri };
   }, [simAmount, simGstRate, simInterState, simUpiId]);
 

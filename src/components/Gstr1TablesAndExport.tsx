@@ -1,7 +1,7 @@
-import { Download, FileSpreadsheet, Search, SlidersHorizontal } from 'lucide-react';
+import { Download, FileJson, FileSpreadsheet, Search, SlidersHorizontal } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { toast } from 'sonner';
-import { exportMultiSheetExcelXml, exportToCsv, exportToExcelXml } from '../lib/export-utils.ts';
+import { downloadBlob, exportMultiSheetExcelXml, exportToCsv, exportToExcelXml } from '../lib/export-utils.ts';
 import { formatINR } from '../shared/gst.ts';
 import {
   buildGstr1ExportDataset,
@@ -131,6 +131,100 @@ export const Gstr1TablesAndExport: React.FC<{
     toast.success('Exported GSTR-1 workbook (Summary, B2B, B2C & HSN)');
   };
 
+  const handleExportPortalJson = () => {
+    const b2bByCtin = new Map<string, Array<{
+      inum: string;
+      idt: string;
+      val: number;
+      pos: string;
+      rchrg: 'Y' | 'N';
+      inv_typ: string;
+      itms: Array<{
+        num: number;
+        itm_det: {
+          txval: number;
+          rt: number;
+          camt: number;
+          samt: number;
+          iamt: number;
+          csamt: number;
+        };
+      }>;
+    }>>();
+
+    for (const r of dataset.b2b) {
+      const rate = r.taxableValue > 0 ? Math.round(((r.cgst + r.sgst + r.igst) / r.taxableValue) * 100) : 0;
+      const entry = {
+        inum: r.invoiceNumber,
+        idt: formatGstr1Date(r.invoiceDate, 'gstn'),
+        val: Number(r.invoiceValue.toFixed(2)),
+        pos: r.placeOfSupplyCode,
+        rchrg: r.reverseCharge,
+        inv_typ: 'R',
+        itms: [
+          {
+            num: 1,
+            itm_det: {
+              txval: Number(r.taxableValue.toFixed(2)),
+              rt: rate,
+              camt: Number(r.cgst.toFixed(2)),
+              samt: Number(r.sgst.toFixed(2)),
+              iamt: Number(r.igst.toFixed(2)),
+              csamt: Number(r.cess.toFixed(2)),
+            },
+          },
+        ],
+      };
+      const existing = b2bByCtin.get(r.ctin) || [];
+      existing.push(entry);
+      b2bByCtin.set(r.ctin, existing);
+    }
+
+    const portalPayload = {
+      gstin: dataset.gstin || 'UNREGISTERED',
+      fp: dataset.fp,
+      gt: Number((dataset.b2bTotals.invoiceValue + dataset.b2cTotals.invoiceValue).toFixed(2)),
+      cur_gt: Number((dataset.b2bTotals.invoiceValue + dataset.b2cTotals.invoiceValue).toFixed(2)),
+      b2b: Array.from(b2bByCtin.entries()).map(([ctin, inv]) => ({ ctin, inv })),
+      b2cs: dataset.b2c.map((r) => ({
+        sply_ty: r.supplyType,
+        rt: r.gstRate,
+        typ: r.type,
+        pos: r.placeOfSupplyCode,
+        txval: Number(r.taxableValue.toFixed(2)),
+        camt: Number(r.cgst.toFixed(2)),
+        samt: Number(r.sgst.toFixed(2)),
+        iamt: Number(r.igst.toFixed(2)),
+        csamt: Number(r.cess.toFixed(2)),
+      })),
+      hsn: {
+        data: dataset.hsn.map((r, idx) => ({
+          num: idx + 1,
+          hsn_sc: r.hsnSac,
+          desc: r.description,
+          uqc: r.uqc.split('-')[0] || 'OTH',
+          qty: Number(r.totalQty.toFixed(2)),
+          val: Number(r.totalValue.toFixed(2)),
+          txval: Number(r.taxableValue.toFixed(2)),
+          iamt: Number(r.igst.toFixed(2)),
+          camt: Number(r.cgst.toFixed(2)),
+          samt: Number(r.sgst.toFixed(2)),
+          csamt: Number(r.cess.toFixed(2)),
+          rt: r.gstRate,
+        })),
+      },
+    };
+
+    const filename = buildGstr1ExportFilename({
+      gstin: dataset.gstin,
+      fp: dataset.fp,
+      scope: 'all',
+      ext: 'json',
+    });
+    downloadBlob(filename, JSON.stringify(portalPayload, null, 2), 'application/json');
+    toast.success('Downloaded GST Portal GSTR-1 JSON file');
+  };
+
   const handleCustomExport = () => {
     const selectedSections: Gstr1ExportSection[] = [
       ...(includeB2b ? (['b2b'] as const) : []),
@@ -196,6 +290,10 @@ export const Gstr1TablesAndExport: React.FC<{
           <Button size="sm" onClick={handleExportAllWorkbook}>
             <FileSpreadsheet className="h-3.5 w-3.5" />
             <span>Export All (.xls)</span>
+          </Button>
+          <Button size="sm" variant="outline" onClick={handleExportPortalJson}>
+            <FileJson className="h-3.5 w-3.5" />
+            <span>GST Portal JSON</span>
           </Button>
           <Button size="sm" variant="outline" onClick={() => handleQuickExcel(activeTable)}>
             <Download className="h-3.5 w-3.5" />

@@ -7,11 +7,16 @@ import type { Gstr3bResult } from '../shared/gstr3b.ts';
 import type { WorkspaceData } from '../types/app.ts';
 import { Gstr1GstnSyncCard } from './Gstr1GstnSyncCard.tsx';
 import { Gstr1TablesAndExport } from './Gstr1TablesAndExport.tsx';
+import { Gstr2bReconciliationView } from './Gstr2bReconciliationView.tsx';
 import { Gstr3bReportPanel } from './Gstr3bReportPanel.tsx';
+import { TdsTcsReconciliationView } from './TdsTcsReconciliationView.tsx';
 import { Button, Card, Select, SkeletonRows, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
 
-export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace }) => {
-  const [tab, setTab] = useState<'gstr1' | 'gstr3b' | 'gstr2b' | 'sales' | 'aging'>('gstr1');
+export const ReportsView: React.FC<{ workspace: WorkspaceData; onRefresh?: () => void }> = ({
+  workspace,
+  onRefresh,
+}) => {
+  const [tab, setTab] = useState<'gstr1' | 'gstr3b' | 'gstr2b' | 'tdstcs' | 'sales' | 'aging'>('gstr1');
   const [period, setPeriod] = useState<string>('all');
   const [loadingGst, setLoadingGst] = useState<boolean>(true);
   const [gstReport, setGstReport] = useState<{
@@ -108,6 +113,7 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
             { id: 'gstr1', label: 'GSTR-1 (Outward)' },
             { id: 'gstr3b', label: 'GSTR-3B Summary' },
             { id: 'gstr2b', label: 'GSTR-2B Recon (ITC)' },
+            { id: 'tdstcs', label: 'TDS / TCS (26Q/27Q)' },
             { id: 'sales', label: 'Sales by Customer & Item' },
             { id: 'aging', label: 'Receivables & Aging' },
           ].map((t) => (
@@ -157,7 +163,7 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
               <span>GSTR-1 JSON</span>
             </Button>
           )}
-          {tab !== 'gstr3b' && (
+          {tab !== 'gstr3b' && tab !== 'gstr2b' && tab !== 'tdstcs' && (
             <>
               <Button size="sm" variant="outline" onClick={handleExportCsv}>
                 <FileSpreadsheet className="h-3.5 w-3.5" />
@@ -226,50 +232,11 @@ export const ReportsView: React.FC<{ workspace: WorkspaceData }> = ({ workspace 
       )}
 
       {tab === 'gstr2b' && (
-        <Card className="overflow-hidden">
-          <div className="border-b border-slate-100 px-5 py-3.5 font-display text-sm font-semibold dark:border-slate-800">
-            GSTR-2B ITC Reconciliation (Purchase Bills vs Portal Auto-Draft)
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className={TABLE_HEAD_ROW}>
-                  <th className="px-5 py-3 font-medium whitespace-nowrap">Bill #</th>
-                  <th className="px-5 py-3 font-medium whitespace-nowrap">Vendor GSTIN</th>
-                  <th className="px-5 py-3 font-medium text-right whitespace-nowrap">Taxable</th>
-                  <th className="px-5 py-3 font-medium text-right whitespace-nowrap">ITC Claimed</th>
-                  <th className="px-5 py-3 font-medium whitespace-nowrap">2B Match Status</th>
-                </tr>
-              </thead>
-              <tbody className={TABLE_BODY}>
-                {workspace.purchases
-                  .filter((p) => p.kind === 'purchase_bill')
-                  .map((p) => {
-                    const v = partyMap.get(p.vendorId);
-                    const matched = Boolean(p.itcEligible && v?.gstin);
-                    return (
-                      <tr key={p.id} className={TABLE_ROW}>
-                        <td className="px-5 py-3 font-mono text-xs whitespace-nowrap">{p.docNumber}</td>
-                        <td className="px-5 py-3 font-mono text-xs whitespace-nowrap">{v?.gstin || 'Unregistered'}</td>
-                        <td className="px-5 py-3 text-right font-mono tabular-nums whitespace-nowrap">{formatINR(p.subtotal)}</td>
-                        <td className="px-5 py-3 text-right font-mono tabular-nums whitespace-nowrap text-emerald-600 dark:text-emerald-400">{formatINR(p.totalTax)}</td>
-                        <td className={`px-5 py-3 text-xs font-medium whitespace-nowrap ${matched ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
-                          {matched ? 'Matched in GSTR-2B' : 'Ineligible / Unregistered'}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                {workspace.purchases.filter((p) => p.kind === 'purchase_bill').length === 0 && (
-                  <tr>
-                    <td colSpan={5} className="px-5 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-                      No purchase bills available for GSTR-2B reconciliation.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Card>
+        <Gstr2bReconciliationView workspace={workspace} onRefresh={onRefresh} />
+      )}
+
+      {tab === 'tdstcs' && (
+        <TdsTcsReconciliationView workspace={workspace} />
       )}
 
       {(tab === 'sales' || tab === 'aging') && (

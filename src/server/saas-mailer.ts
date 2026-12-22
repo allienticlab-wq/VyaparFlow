@@ -224,9 +224,127 @@ export async function createSubscriptionRenewalInvoiceAndEmail(params: {
   };
 }
 
+export async function sendDowngradedToFreeEmail(params: {
+  name: string;
+  email: string;
+  businessName: string;
+  previousPlanId: PlanId;
+}) {
+  const prevPlan = getPlanById(params.previousPlanId);
+  const baseUrl = getAppBaseUrl();
+  const safeName = escapeHtml(params.name || 'Customer');
+  const safeBiz = escapeHtml(params.businessName || 'your business');
+  const bodyHtml = `
+    <h2 style="margin: 0 0 10px; color: #0f172a; font-size: 20px;">Plan Moved to Free Forever</h2>
+    <p style="margin: 0 0 14px; color: #334155;">
+      Hi ${safeName},<br />
+      Your <strong>${escapeHtml(prevPlan.name)}</strong> subscription for <strong>${safeBiz}</strong> has expired without payment, so we have automatically moved your workspace to our <strong>Free Forever (₹0/mo)</strong> plan.
+    </p>
+    <p style="margin: 0 0 14px; color: #334155;">
+      All your invoices, customers, and GST reports remain completely safe and accessible (up to 25 invoices/month on Free Forever). You can upgrade back anytime from <strong>Plans &amp; Billing</strong>.
+    </p>
+    <p style="margin: 18px 0;">
+      <a href="${escapeHtml(baseUrl)}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; padding: 11px 22px; border-radius: 8px; font-weight: 600; font-size: 14px;">
+        Open Workspace &amp; Upgrade
+      </a>
+    </p>
+    <p style="margin: 10px 0 0; font-size: 12px; color: #64748b;">
+      VyaparFlow GST · Allientic Lab Technologies
+    </p>
+  `;
+  return sendPlatformEmail({
+    recipientEmail: params.email,
+    subject: `Your plan for ${params.businessName} has moved to Free Forever`,
+    bodyHtml,
+    templateEvent: 'saas_downgraded_free',
+    senderName: 'VyaparFlow GST · Allientic Lab Technologies',
+  });
+}
+
+export async function resendSubscriptionInvoiceEmail(invoiceId: number) {
+  const [inv] = await db.select().from(subscriptionInvoices).where(eq(subscriptionInvoices.id, invoiceId));
+  if (!inv) throw new Error('Subscription invoice not found');
+  const [org] = await db.select().from(organizations).where(eq(organizations.id, inv.orgId));
+  if (!org) throw new Error('Organization not found');
+  const [owner] = await db.select().from(users).where(eq(users.id, org.ownerUserId));
+  if (!owner?.email) throw new Error('Organization owner email not found');
+
+  const plan = getPlanById(inv.planId as PlanId);
+  const baseUrl = getAppBaseUrl();
+  const bodyHtml = `
+    <h2 style="margin: 0 0 10px; color: #0f172a; font-size: 20px;">Reminder: Subscription Renewal Invoice</h2>
+    <p style="margin: 0 0 14px; color: #334155;">
+      Hi ${escapeHtml(owner.name || 'Customer')},<br />
+      This is a reminder for your subscription invoice <strong>${escapeHtml(inv.receiptNumber)}</strong> for <strong>${escapeHtml(org.name)}</strong>.
+    </p>
+    <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px; border: 1px solid #e2e8f0;">
+      <tbody>
+        <tr style="background: #f8fafc;">
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Invoice Number</td>
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 600; text-align: right;">${escapeHtml(inv.receiptNumber)}</td>
+        </tr>
+        <tr>
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Plan &amp; Cycle</td>
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; text-align: right;">${escapeHtml(plan.name)} (${escapeHtml(inv.billingCycle)})</td>
+        </tr>
+        <tr>
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Due Date</td>
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; text-align: right;">${escapeHtml(inv.dueDate || 'Due now')}</td>
+        </tr>
+        <tr style="background: #eef2ff;">
+          <td style="padding: 10px 12px; font-weight: 700; color: #0f172a;">Total Payable (incl. 18% GST)</td>
+          <td style="padding: 10px 12px; font-weight: 700; color: #4f46e5; text-align: right; font-size: 15px;">${escapeHtml(formatINR(Number(inv.totalInr || 0)))}</td>
+        </tr>
+      </tbody>
+    </table>
+    <p style="margin: 18px 0;">
+      <a href="${escapeHtml(baseUrl)}" style="display: inline-block; background: #4f46e5; color: #ffffff; text-decoration: none; padding: 11px 22px; border-radius: 8px; font-weight: 600; font-size: 14px;">
+        Pay Invoice Now
+      </a>
+    </p>
+  `;
+
+  const emailLog = await sendPlatformEmail({
+    recipientEmail: owner.email,
+    subject: `Reminder: Invoice ${inv.receiptNumber} (${formatINR(Number(inv.totalInr || 0))}) — ${org.name}`,
+    bodyHtml,
+    templateEvent: 'saas_renewal_reminder',
+    senderName: 'VyaparFlow GST · Allientic Lab Technologies',
+  });
+
+  await db
+    .update(subscriptionInvoices)
+    .set({ emailedAt: new Date() })
+    .where(eq(subscriptionInvoices.id, inv.id));
+
+  return {
+    emailSentTo: owner.email,
+    status: emailLog?.status ?? 'skipped',
+  };
+}
+
+export async function syncSubscriptionPrices() {
+  const allSubs = await db.select().from(subscriptions);
+  let updatedCount = 0;
+  for (const sub of allSubs) {
+    const planId = (sub.planId || 'free') as PlanId;
+    const cycle: BillingCycle = sub.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const expectedPrice = planId === 'free' ? 0 : getPlanPriceInr(planId, cycle);
+    if (Number(sub.priceInr || 0) !== expectedPrice) {
+      await db
+        .update(subscriptions)
+        .set({ priceInr: expectedPrice, updatedAt: new Date() })
+        .where(eq(subscriptions.id, sub.id));
+      updatedCount += 1;
+    }
+  }
+  return { checked: allSubs.length, updatedCount };
+}
+
 export async function runExpiringSubscriptionCheck(params?: { withinDays?: number }) {
   const withinDays = Math.max(0, Math.min(30, params?.withinDays ?? 5));
-  const cutoff = Date.now() + withinDays * 86400_000;
+  const nowMs = Date.now();
+  const cutoff = nowMs + withinDays * 86400_000;
 
   const allSubs = await db
     .select()
@@ -240,10 +358,57 @@ export async function runExpiringSubscriptionCheck(params?: { withinDays?: numbe
     emailSentTo: string;
     totalInr: number;
   }> = [];
+  const downgraded: Array<{
+    orgId: number;
+    previousPlanId: PlanId;
+    emailSentTo: string;
+  }> = [];
 
   for (const sub of allSubs) {
     if (sub.planId === 'free') continue;
     const endTime = new Date(sub.currentPeriodEnd).getTime();
+
+    // Auto-downgrade expired unpaid subscriptions & trials to Free Forever with email notice
+    if (endTime <= nowMs) {
+      const previousPlanId = sub.planId as PlanId;
+      await db
+        .update(subscriptions)
+        .set({
+          planId: 'free',
+          billingCycle: 'monthly',
+          status: 'active',
+          priceInr: 0,
+          autoRenew: false,
+          currentPeriodStart: new Date(nowMs),
+          currentPeriodEnd: new Date(nowMs + 3650 * 86400_000),
+          updatedAt: new Date(nowMs),
+        })
+        .where(eq(subscriptions.id, sub.id));
+
+      try {
+        const [org] = await db.select().from(organizations).where(eq(organizations.id, sub.orgId));
+        const [owner] = org
+          ? await db.select().from(users).where(eq(users.id, org.ownerUserId))
+          : [];
+        if (org && owner?.email) {
+          await sendDowngradedToFreeEmail({
+            name: owner.name || 'Customer',
+            email: owner.email,
+            businessName: org.name,
+            previousPlanId,
+          });
+          downgraded.push({
+            orgId: sub.orgId,
+            previousPlanId,
+            emailSentTo: owner.email,
+          });
+        }
+      } catch (err) {
+        console.error(`Downgrade email failed for org ${sub.orgId}:`, err);
+      }
+      continue;
+    }
+
     if (endTime > cutoff) continue;
 
     // Avoid duplicate pending invoices for the same org
@@ -265,7 +430,7 @@ export async function runExpiringSubscriptionCheck(params?: { withinDays?: numbe
         planId: sub.planId as PlanId,
         billingCycle: sub.billingCycle === 'annual' ? 'annual' : 'monthly',
         dueDays: 7,
-        markPastDueIfExpired: true,
+        markPastDueIfExpired: false,
       });
       if (out.invoice) {
         results.push({
@@ -280,7 +445,13 @@ export async function runExpiringSubscriptionCheck(params?: { withinDays?: numbe
     }
   }
 
-  return { checked: allSubs.length, invoicesSent: results.length, results };
+  return {
+    checked: allSubs.length,
+    invoicesSent: results.length,
+    downgradedCount: downgraded.length,
+    results,
+    downgraded,
+  };
 }
 
 export async function sendPasswordResetEmail(params: {
@@ -321,9 +492,12 @@ async function executeScheduledRenewalCheck() {
   if (renewalRunning) return;
   renewalRunning = true;
   try {
+    await syncSubscriptionPrices();
     const report = await runExpiringSubscriptionCheck({ withinDays: 5 });
-    if (report.invoicesSent > 0) {
-      console.log(`Daily renewal check: emailed ${report.invoicesSent} renewal invoice(s) out of ${report.checked} subscription(s).`);
+    if (report.invoicesSent > 0 || report.downgradedCount > 0) {
+      console.log(
+        `Daily renewal check: emailed ${report.invoicesSent} renewal invoice(s), downgraded ${report.downgradedCount} expired plan(s) to Free Forever.`,
+      );
     }
   } catch (err) {
     console.error('Daily renewal check error:', err);
@@ -334,10 +508,10 @@ async function executeScheduledRenewalCheck() {
 
 export function startRenewalScheduler() {
   if (renewalBootTimer || renewalIntervalTimer) return;
-  // Run once shortly after startup so server boot stays fast
+  // Sync stale pricing immediately & run check shortly after startup
   renewalBootTimer = setTimeout(() => {
     void executeScheduledRenewalCheck();
-  }, 45_000);
+  }, 30_000);
   renewalBootTimer.unref?.();
 
   // Repeat every 24 hours automatically

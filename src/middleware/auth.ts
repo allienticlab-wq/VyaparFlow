@@ -31,31 +31,122 @@ export const ROLE_HIERARCHY: Record<OrgRole, number> = {
   Admin: 5,
 };
 
+export const SESSION_COOKIE_NAME = 'vf_session';
+const SESSION_TTL_SECONDS = 60 * 60 * 12;
+
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function isSecureRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0]?.trim().toLowerCase();
+  return proto === 'https';
+}
+
+export function setSessionCookie(req: Request, res: Response, token: string): void {
+  const encoded = encodeURIComponent(token);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encoded}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${SESSION_TTL_SECONDS}`,
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function isTrustedCookieMutation(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (req.headers['x-requested-with']) return true;
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0]?.trim().toLowerCase();
+    const host = String(req.headers.host || '').trim().toLowerCase();
+    return Boolean(originHost && (originHost === forwardedHost || originHost === host));
+  } catch {
+    return false;
+  }
+}
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
+  let token = '';
+  let usedCookie = false;
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Unauthorized: Missing token' });
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice('Bearer '.length).trim();
+  } else {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME]!;
+      usedCookie = true;
+    }
+  }
+
+  if (!token) {
+    res.status(401).json({ error: 'Unauthorized: Missing session' });
     return;
   }
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token || !token.startsWith('vf1.')) {
+  if (!token.startsWith('vf1.')) {
     res.status(401).json({ error: 'Unauthorized: Invalid session token. Please sign in with Email and Password.' });
+    return;
+  }
+  if (usedCookie && !isTrustedCookieMutation(req)) {
+    res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
     return;
   }
 
   try {
     const payload = verifySessionToken(token);
     if (!payload) {
+      if (usedCookie) clearSessionCookie(req, res);
       res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
       return;
     }
     const [dbUser] = await db.select().from(users).where(eq(users.id, payload.userId));
     if (!dbUser || !dbUser.isActive) {
-      res.status(403).json({ error: 'Account is disabled or not found.' });
+      if (usedCookie) clearSessionCookie(req, res);
+      res.status(401).json({ error: 'Account is disabled or not found. Please sign in.' });
       return;
     }
     req.user = {

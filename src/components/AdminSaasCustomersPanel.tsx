@@ -2,6 +2,7 @@ import {
   Ban,
   Building2,
   CheckCircle2,
+  Download,
   IndianRupee,
   Mail,
   RefreshCw,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
+import { exportToCsv } from '../lib/export-utils.ts';
 import { authFetch } from '../lib/firebase.ts';
 import { formatINR } from '../shared/gst.ts';
 import { getPlanById, type BillingCycle, type PlanId } from '../shared/plans.ts';
@@ -80,13 +82,27 @@ interface SaasOverviewPayload {
   invoices: SaasInvoiceRow[];
 }
 
+interface SaasEmailLogRow {
+  id: number;
+  recipientEmail: string;
+  subject: string;
+  templateEvent: string;
+  provider: string;
+  status: string;
+  errorMessage?: string | null;
+  sentAt: string;
+}
+
 export const AdminSaasCustomersPanel: React.FC<{ onRefresh: () => void }> = ({ onRefresh }) => {
   const [data, setData] = useState<SaasOverviewPayload | null>(null);
+  const [emailLogs, setEmailLogs] = useState<SaasEmailLogRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [planFilter, setPlanFilter] = useState<'all' | PlanId>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'trialing' | 'past_due' | 'cancelled'>('all');
   const [runningCheck, setRunningCheck] = useState(false);
+  const [syncingPrices, setSyncingPrices] = useState(false);
+  const [resendingInvoiceId, setResendingInvoiceId] = useState<number | null>(null);
 
   // Modals
   const [manageTarget, setManageTarget] = useState<SaasCustomerRow | null>(null);
@@ -121,13 +137,20 @@ export const AdminSaasCustomersPanel: React.FC<{ onRefresh: () => void }> = ({ o
   const loadOverview = useCallback(async () => {
     setLoading(true);
     try {
-      const resp = await authFetch('/api/admin/saas/overview');
+      const [resp, logsResp] = await Promise.all([
+        authFetch('/api/admin/saas/overview'),
+        authFetch('/api/admin/saas/email-logs'),
+      ]);
       if (!resp.ok) {
         const err = (await resp.json()) as { error?: string };
         throw new Error(err.error || 'Failed to load SaaS customers');
       }
       const payload = (await resp.json()) as SaasOverviewPayload;
       setData(payload);
+      if (logsResp.ok) {
+        const logsData = (await logsResp.json()) as { logs?: SaasEmailLogRow[] };
+        setEmailLogs(logsData.logs || []);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Unable to load customer overview');
     } finally {
@@ -280,17 +303,78 @@ export const AdminSaasCustomersPanel: React.FC<{ onRefresh: () => void }> = ({ o
         method: 'POST',
         body: JSON.stringify({ withinDays: 5 }),
       });
-      const out = (await resp.json()) as { checked?: number; invoicesSent?: number; error?: string };
+      const out = (await resp.json()) as {
+        checked?: number;
+        invoicesSent?: number;
+        downgradedCount?: number;
+        error?: string;
+      };
       if (!resp.ok) {
         throw new Error(out.error || 'Auto-invoice check failed');
       }
-      toast.success(`Checked ${out.checked ?? 0} subscriptions · Sent ${out.invoicesSent ?? 0} renewal invoice(s)`);
+      toast.success(
+        `Checked ${out.checked ?? 0} subscriptions · Sent ${out.invoicesSent ?? 0} invoice(s) · Downgraded ${out.downgradedCount ?? 0} expired to Free`,
+      );
       await loadOverview();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Renewal check failed');
     } finally {
       setRunningCheck(false);
     }
+  };
+
+  const handleSyncPrices = async () => {
+    setSyncingPrices(true);
+    try {
+      const resp = await authFetch('/api/admin/saas/sync-prices', { method: 'POST' });
+      const out = (await resp.json()) as { checked?: number; updatedCount?: number; error?: string };
+      if (!resp.ok) throw new Error(out.error || 'Failed to sync prices');
+      toast.success(`Synced ${out.updatedCount ?? 0} of ${out.checked ?? 0} subscription price(s)`);
+      await loadOverview();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Price sync failed');
+    } finally {
+      setSyncingPrices(false);
+    }
+  };
+
+  const handleResendInvoiceEmail = async (inv: SaasInvoiceRow) => {
+    setResendingInvoiceId(inv.id);
+    try {
+      const resp = await authFetch(`/api/admin/saas/invoices/${inv.id}/resend`, { method: 'POST' });
+      const out = (await resp.json()) as { emailSentTo?: string; error?: string };
+      if (!resp.ok) throw new Error(out.error || 'Failed to resend invoice email');
+      toast.success(`Reminder email resent to ${out.emailSentTo || inv.ownerEmail}`);
+      await loadOverview();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Resend failed');
+    } finally {
+      setResendingInvoiceId(null);
+    }
+  };
+
+  const handleExportCustomersCsv = () => {
+    if (!data) return;
+    exportToCsv(
+      `saas_customers_revenue_${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Org ID', 'Business Name', 'GSTIN', 'Owner Name', 'Owner Email', 'Plan', 'Billing Cycle', 'Status', 'Price (INR)', 'Invoices Used', 'Total Paid (INR)', 'Pending Due (INR)', 'Period End'],
+      data.customers.map((c) => [
+        c.orgId,
+        c.orgName,
+        c.gstin || '',
+        c.ownerName,
+        c.ownerEmail,
+        c.planId,
+        c.billingCycle,
+        c.status,
+        c.priceInr,
+        c.invoicesCreated,
+        c.totalPaidInr,
+        c.pendingDueInr,
+        c.currentPeriodEnd ? new Date(c.currentPeriodEnd).toISOString().slice(0, 10) : '',
+      ]),
+    );
+    toast.success('Exported SaaS customers & revenue CSV');
   };
 
   const handleSendTestEmail = async (e: React.FormEvent) => {
@@ -337,6 +421,14 @@ export const AdminSaasCustomersPanel: React.FC<{ onRefresh: () => void }> = ({ o
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" disabled={!data} onClick={handleExportCustomersCsv}>
+            <Download className="h-3.5 w-3.5" />
+            <span>Export CSV</span>
+          </Button>
+          <Button size="sm" variant="outline" disabled={syncingPrices} onClick={handleSyncPrices}>
+            <RefreshCw className={`h-3.5 w-3.5 ${syncingPrices ? 'animate-spin' : ''}`} />
+            <span>Sync Prices</span>
+          </Button>
           <Button size="sm" variant="outline" onClick={() => setTestEmailOpen(true)}>
             <Mail className="h-3.5 w-3.5" />
             <span>Send Test Email</span>
@@ -596,16 +688,27 @@ export const AdminSaasCustomersPanel: React.FC<{ onRefresh: () => void }> = ({ o
                   </td>
                   <td className="px-4 py-3 text-right whitespace-nowrap">
                     {inv.status === 'pending' || inv.status === 'overdue' ? (
-                      <Button
-                        size="sm"
-                        onClick={() => {
-                          setMarkPaidTarget(inv);
-                          setMarkPaidForm({ paymentProvider: 'manual', gatewayRef: '' });
-                        }}
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        <span>Mark Paid &amp; Renew</span>
-                      </Button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={resendingInvoiceId === inv.id}
+                          onClick={() => handleResendInvoiceEmail(inv)}
+                        >
+                          <Mail className="h-3.5 w-3.5" />
+                          <span>{resendingInvoiceId === inv.id ? 'Sending...' : 'Resend'}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            setMarkPaidTarget(inv);
+                            setMarkPaidForm({ paymentProvider: 'manual', gatewayRef: '' });
+                          }}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>Mark Paid &amp; Renew</span>
+                        </Button>
+                      </div>
                     ) : (
                       <span className="font-mono text-[11px] text-slate-400">{inv.gatewayRef || inv.paymentProvider}</span>
                     )}
@@ -616,6 +719,65 @@ export const AdminSaasCustomersPanel: React.FC<{ onRefresh: () => void }> = ({ o
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
                     No subscription invoices generated yet. Click <strong>Invoice</strong> on any customer above to send a renewal request.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {/* SaaS Email Delivery Log Viewer */}
+      <Card className="overflow-hidden">
+        <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800">
+          <span className="font-display text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+            <Mail className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+            <span>Platform Email Delivery Log ({emailLogs.length})</span>
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs tabular-nums">
+            <thead>
+              <tr className={TABLE_HEAD_ROW}>
+                <th className="px-4 py-2.5 font-medium whitespace-nowrap">Sent At</th>
+                <th className="px-4 py-2.5 font-medium whitespace-nowrap">Recipient</th>
+                <th className="px-4 py-2.5 font-medium whitespace-nowrap">Event</th>
+                <th className="px-4 py-2.5 font-medium">Subject</th>
+                <th className="px-4 py-2.5 font-medium whitespace-nowrap">Channel</th>
+                <th className="px-4 py-2.5 font-medium whitespace-nowrap">Status</th>
+              </tr>
+            </thead>
+            <tbody className={TABLE_BODY}>
+              {emailLogs.map((log) => (
+                <tr key={log.id} className={TABLE_ROW}>
+                  <td className="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    {log.sentAt ? new Date(log.sentAt).toLocaleString('en-IN') : '—'}
+                  </td>
+                  <td className="px-4 py-2.5 font-mono whitespace-nowrap">{log.recipientEmail}</td>
+                  <td className="px-4 py-2.5 whitespace-nowrap uppercase text-[10px] tracking-wide text-slate-500 dark:text-slate-400">
+                    {log.templateEvent.replace(/^saas_/, '').replace(/_/g, ' ')}
+                  </td>
+                  <td className="px-4 py-2.5 max-w-xs truncate text-slate-800 dark:text-slate-200">{log.subject}</td>
+                  <td className="px-4 py-2.5 uppercase text-[10px] whitespace-nowrap text-slate-500">{log.provider}</td>
+                  <td className="px-4 py-2.5 whitespace-nowrap">
+                    <span
+                      className={`font-semibold uppercase tracking-wide ${
+                        log.status === 'sent'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : log.status === 'failed'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {log.status}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+              {!loading && emailLogs.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500 dark:text-slate-400">
+                    No platform emails sent yet. Welcome emails, renewal invoices, downgrade notices, and test emails will appear here.
                   </td>
                 </tr>
               )}

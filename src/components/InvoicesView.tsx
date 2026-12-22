@@ -1,17 +1,21 @@
 import {
   Copy,
   CreditCard,
+  Download,
   FilePlus2,
   Mail,
   Search,
   Share2,
   Trash2,
+  Truck,
 } from 'lucide-react';
 import React, { useState } from 'react';
 import { toast } from 'sonner';
+import { exportToCsv } from '../lib/export-utils.ts';
 import { authFetch } from '../lib/firebase.ts';
 import { formatINR } from '../shared/gst.ts';
 import type { InvoiceRecord, NavView, WorkspaceData } from '../types/app.ts';
+import { NicEwayBillModal } from './NicEwayBillModal.tsx';
 import { PaymentSdkCheckoutModal, type PaymentSdkSession } from './PaymentSdkCheckoutModal.tsx';
 import { ShareModal } from './ShareModal.tsx';
 import {
@@ -35,6 +39,7 @@ export const InvoicesView: React.FC<{
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [shareInvoice, setShareInvoice] = useState<InvoiceRecord | null>(null);
+  const [ewbInvoice, setEwbInvoice] = useState<InvoiceRecord | null>(null);
   const [sdkModalOpen, setSdkModalOpen] = useState(false);
   const [sdkSession, setSdkSession] = useState<PaymentSdkSession | null>(null);
   const [sdkInvoiceId, setSdkInvoiceId] = useState(0);
@@ -90,12 +95,43 @@ export const InvoicesView: React.FC<{
       });
       if (!resp.ok) throw new Error('Bulk action failed');
       const d = await resp.json();
-      toast.success(`Updated ${d.affected} invoices`);
+      toast.success(
+        action === 'send_reminders'
+          ? `Sent payment reminder emails for ${d.affected} invoice(s)`
+          : `Updated ${d.affected} invoice(s)`,
+      );
       setSelectedIds([]);
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Bulk action error');
     }
+  };
+
+  const unpaidIds = workspace.invoices
+    .filter((i) => i.status !== 'void' && i.status !== 'draft' && i.balanceDue > 0)
+    .map((i) => i.id);
+
+  const handleExportSelectedCsv = () => {
+    const rows = workspace.invoices.filter((i) => selectedIds.includes(i.id));
+    if (rows.length === 0) return;
+    exportToCsv(
+      `selected_invoices_${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Invoice #', 'Customer', 'GSTIN', 'Issue Date', 'Due Date', 'Status', 'Total', 'Balance Due'],
+      rows.map((inv) => {
+        const party = workspace.parties.find((p) => p.id === inv.partyId);
+        return [
+          inv.invoiceNumber,
+          party?.companyName || party?.name || 'Customer',
+          party?.gstin || 'B2C',
+          inv.issueDate,
+          inv.dueDate,
+          inv.status,
+          inv.grandTotal,
+          inv.balanceDue,
+        ];
+      }),
+    );
+    toast.success(`Exported ${rows.length} selected invoice(s) to CSV`);
   };
 
   return (
@@ -132,10 +168,25 @@ export const InvoicesView: React.FC<{
           </div>
         </div>
 
-        <Button size="sm" onClick={() => onNavigate('invoice-editor')}>
-          <FilePlus2 className="h-4 w-4" />
-          <span>New GST Invoice</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {unpaidIds.length > 0 && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setSelectedIds(unpaidIds);
+                toast.info(`Selected ${unpaidIds.length} unpaid invoice(s) — click Send Reminders below.`);
+              }}
+            >
+              <Mail className="h-3.5 w-3.5" />
+              <span>Select Unpaid ({unpaidIds.length})</span>
+            </Button>
+          )}
+          <Button size="sm" onClick={() => onNavigate('invoice-editor')}>
+            <FilePlus2 className="h-4 w-4" />
+            <span>New GST Invoice</span>
+          </Button>
+        </div>
       </div>
 
       {selectedIds.length > 0 && (
@@ -143,10 +194,14 @@ export const InvoicesView: React.FC<{
           <span className="font-medium text-indigo-900 dark:text-indigo-200">
             {selectedIds.length} invoice(s) selected
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="outline" onClick={() => handleBulk('send_reminders')}>
               <Mail className="h-3.5 w-3.5" />
               <span>Send Reminders</span>
+            </Button>
+            <Button size="sm" variant="outline" onClick={handleExportSelectedCsv}>
+              <Download className="h-3.5 w-3.5" />
+              <span>Export CSV</span>
             </Button>
             <Button size="sm" variant="outline" onClick={() => handleBulk('mark_sent')}>
               Mark Finalized
@@ -216,6 +271,11 @@ export const InvoicesView: React.FC<{
                         {inv.eInvoice?.status === 'generated' && (
                           <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">IRN Active</div>
                         )}
+                        {inv.eWayBill?.ewbNo && inv.eWayBill.status !== 'cancelled' && (
+                          <div className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400">
+                            EWB {inv.eWayBill.ewbNo}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         <div className="font-medium text-slate-900 dark:text-slate-100">
@@ -248,6 +308,26 @@ export const InvoicesView: React.FC<{
                               title="Collect Online Payment"
                             >
                               <CreditCard className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            </Button>
+                          )}
+                          {inv.isFinalized && inv.status !== 'void' && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setEwbInvoice(inv)}
+                              title={
+                                inv.eWayBill?.ewbNo && inv.eWayBill.status !== 'cancelled'
+                                  ? `NIC E-Way Bill (${inv.eWayBill.ewbNo})`
+                                  : 'Generate NIC E-Way Bill'
+                              }
+                            >
+                              <Truck
+                                className={`h-3.5 w-3.5 ${
+                                  inv.eWayBill?.ewbNo && inv.eWayBill.status !== 'cancelled'
+                                    ? 'text-indigo-600 dark:text-indigo-400'
+                                    : ''
+                                }`}
+                              />
                             </Button>
                           )}
                           <Button
@@ -308,6 +388,17 @@ export const InvoicesView: React.FC<{
           amount={shareInvoice.balanceDue > 0 ? shareInvoice.balanceDue : shareInvoice.grandTotal}
           dueDate={shareInvoice.dueDate}
           onRefresh={onRefresh}
+        />
+      )}
+
+      {ewbInvoice && (
+        <NicEwayBillModal
+          open={Boolean(ewbInvoice)}
+          onOpenChange={(o) => !o && setEwbInvoice(null)}
+          org={workspace.organization}
+          invoice={ewbInvoice}
+          party={workspace.parties.find((p) => p.id === ewbInvoice.partyId)}
+          onSuccess={onRefresh}
         />
       )}
 

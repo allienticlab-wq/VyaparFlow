@@ -11,7 +11,7 @@ export interface SetupStatusResponse {
   adminExists: boolean;
 }
 
-// Held strictly in JS memory (never written to localStorage or sessionStorage)
+// Active user metadata held in JS memory; persistent auth lives in an HttpOnly cookie set by the server
 let memorySessionToken: string | null = null;
 let memorySessionUser: SessionUser | null = null;
 const authListeners = new Set<(user: SessionUser | null) => void>();
@@ -24,14 +24,48 @@ function emitAuthState(user: SessionUser | null) {
 
 export function subscribeAuthState(listener: (user: SessionUser | null) => void): () => void {
   authListeners.add(listener);
-  listener(memorySessionUser && memorySessionToken ? memorySessionUser : null);
+  listener(memorySessionUser);
   return () => {
     authListeners.delete(listener);
   };
 }
 
+export async function restoreSession(): Promise<SessionUser | null> {
+  try {
+    const resp = await fetch('/api/auth/me', {
+      credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'VyaparFlow' },
+    });
+    if (!resp.ok) {
+      memorySessionUser = null;
+      memorySessionToken = null;
+      emitAuthState(null);
+      return null;
+    }
+    const data = await readJsonSafe<{
+      user?: { uid: string; email: string; name: string; isPlatformAdmin?: boolean };
+    }>(resp);
+    if (!data?.user) {
+      memorySessionUser = null;
+      emitAuthState(null);
+      return null;
+    }
+    memorySessionUser = {
+      uid: data.user.uid,
+      email: data.user.email,
+      name: data.user.name,
+      isPlatformAdmin: Boolean(data.user.isPlatformAdmin),
+      authMethod: 'password',
+    };
+    emitAuthState(memorySessionUser);
+    return memorySessionUser;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchSetupStatus(): Promise<SetupStatusResponse> {
-  const resp = await fetch('/api/auth/setup-status');
+  const resp = await fetch('/api/auth/setup-status', { credentials: 'same-origin' });
   if (!resp.ok) {
     return { setupRequired: false, adminExists: true };
   }
@@ -49,19 +83,28 @@ export interface AdminSetupPayload {
   phone?: string;
 }
 
+async function readJsonSafe<T>(resp: Response): Promise<T | null> {
+  try {
+    return (await resp.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
 export async function setupFirstAdmin(payload: AdminSetupPayload): Promise<SessionUser> {
   const resp = await fetch('/api/auth/setup-admin', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
     body: JSON.stringify(payload),
   });
-  const data = (await resp.json()) as {
+  const data = await readJsonSafe<{
     token?: string;
     user?: { uid: string; email: string; name: string; isPlatformAdmin?: boolean };
     error?: string;
-  };
-  if (!resp.ok || !data.token || !data.user) {
-    throw new Error(data.error || 'Failed to complete first-time admin setup');
+  }>(resp);
+  if (!resp.ok || !data?.token || !data?.user) {
+    throw new Error(data?.error || 'Failed to complete first-time admin setup');
   }
   memorySessionToken = data.token;
   memorySessionUser = {
@@ -78,16 +121,22 @@ export async function setupFirstAdmin(payload: AdminSetupPayload): Promise<Sessi
 export async function loginWithEmailPassword(email: string, password: string): Promise<SessionUser> {
   const resp = await fetch('/api/auth/login', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password }),
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
+    body: JSON.stringify({ email: email.trim(), password }),
   });
-  const data = (await resp.json()) as {
+  const data = await readJsonSafe<{
     token?: string;
     user?: { uid: string; email: string; name: string; isPlatformAdmin?: boolean };
     error?: string;
-  };
-  if (!resp.ok || !data.token || !data.user) {
-    throw new Error(data.error || 'Invalid email ID or password');
+  }>(resp);
+  if (!resp.ok || !data?.token || !data?.user) {
+    throw new Error(
+      data?.error ||
+        (resp.status >= 500
+          ? 'Server is temporarily unavailable. Please try again in a moment.'
+          : 'Invalid email ID or password'),
+    );
   }
   memorySessionToken = data.token;
   memorySessionUser = {
@@ -120,22 +169,22 @@ export interface CommercialRegisterPayload {
   };
   planId?: 'free' | 'starter' | 'growth' | 'enterprise';
   billingCycle?: 'monthly' | 'annual';
-  includeDemoData?: boolean;
 }
 
 export async function registerWithEmailPassword(payload: CommercialRegisterPayload): Promise<SessionUser> {
   const resp = await fetch('/api/auth/register', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
+    body: JSON.stringify({ ...payload, email: payload.email.trim() }),
   });
-  const data = (await resp.json()) as {
+  const data = await readJsonSafe<{
     token?: string;
     user?: { uid: string; email: string; name: string; isPlatformAdmin?: boolean };
     error?: string;
-  };
-  if (!resp.ok || !data.token || !data.user) {
-    throw new Error(data.error || 'Failed to create account');
+  }>(resp);
+  if (!resp.ok || !data?.token || !data?.user) {
+    throw new Error(data?.error || 'Failed to create account');
   }
   memorySessionToken = data.token;
   memorySessionUser = {
@@ -152,30 +201,41 @@ export async function registerWithEmailPassword(payload: CommercialRegisterPaylo
 export async function requestPasswordReset(email: string): Promise<{ ok: boolean; message: string }> {
   const resp = await fetch('/api/auth/forgot-password', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email }),
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
+    body: JSON.stringify({ email: email.trim() }),
   });
-  const data = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+  const data = await readJsonSafe<{ ok?: boolean; message?: string; error?: string }>(resp);
   if (!resp.ok) {
-    throw new Error(data.error || 'Unable to send password reset link');
+    throw new Error(data?.error || 'Unable to send password reset link');
   }
-  return { ok: true, message: data.message || 'Check your email for the password reset link.' };
+  return { ok: true, message: data?.message || 'Check your email for the password reset link.' };
 }
 
 export async function confirmPasswordReset(token: string, newPassword: string): Promise<{ ok: boolean; message: string }> {
   const resp = await fetch('/api/auth/reset-password', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'VyaparFlow' },
     body: JSON.stringify({ token, newPassword }),
   });
-  const data = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+  const data = await readJsonSafe<{ ok?: boolean; message?: string; error?: string }>(resp);
   if (!resp.ok) {
-    throw new Error(data.error || 'Failed to reset password');
+    throw new Error(data?.error || 'Failed to reset password');
   }
-  return { ok: true, message: data.message || 'Password reset successfully.' };
+  return { ok: true, message: data?.message || 'Password reset successfully.' };
 }
 
 export const logOut = async () => {
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'VyaparFlow' },
+    });
+  } catch {
+    // Best-effort cookie clearing
+  }
   memorySessionToken = null;
   memorySessionUser = null;
   emitAuthState(null);
@@ -183,11 +243,13 @@ export const logOut = async () => {
 
 export async function authFetch(input: string, init: RequestInit & { orgId?: number } = {}): Promise<Response> {
   const headers = new Headers(init.headers);
+  headers.set('X-Requested-With', 'VyaparFlow');
 
-  if (!memorySessionToken) {
+  if (memorySessionToken) {
+    headers.set('Authorization', `Bearer ${memorySessionToken}`);
+  } else if (!memorySessionUser) {
     throw new Error('Please sign in first.');
   }
-  headers.set('Authorization', `Bearer ${memorySessionToken}`);
 
   if (init.orgId) {
     headers.set('X-Org-Id', String(init.orgId));
@@ -195,7 +257,7 @@ export async function authFetch(input: string, init: RequestInit & { orgId?: num
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const resp = await fetch(input, { ...init, headers });
+  const resp = await fetch(input, { ...init, headers, credentials: 'same-origin' });
   if (resp.status === 403) {
     void resp
       .clone()
