@@ -147,6 +147,13 @@ const AuthenticatedApp: React.FC<{
   }, []);
 
   useEffect(() => {
+    if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistrations().then((regs) => {
+        for (const r of regs) {
+          void r.unregister();
+        }
+      }).catch(() => {});
+    }
     const unsub = subscribeAuthState((u) => {
       setSessionUser(u);
     });

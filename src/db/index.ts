@@ -12,10 +12,11 @@ export const createPool = () => {
     const poolConfig = databaseUrl
       ? { connectionString: databaseUrl }
       : {
-          host: process.env['SQL_HOST'],
-          user: process.env['SQL_USER'],
-          password: process.env['SQL_PASSWORD'],
-          database: process.env['SQL_DB_NAME'],
+          host: process.env['SQL_HOST'] || process.env['PGHOST'],
+          user: process.env['SQL_USER'] || process.env['PGUSER'],
+          password: process.env['SQL_PASSWORD'] || process.env['PGPASSWORD'],
+          database: process.env['SQL_DB_NAME'] || process.env['PGDATABASE'],
+          port: process.env['PGPORT'] ? Number(process.env['PGPORT']) : undefined,
         };
 
     global._postgresPool = new Pool({

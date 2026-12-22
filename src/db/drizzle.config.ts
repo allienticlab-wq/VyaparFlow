@@ -4,10 +4,10 @@ import * as dotenv from 'dotenv';
 dotenv.config();
 
 const databaseUrl = process.env['DATABASE_URL'];
-const sqlHost = process.env['SQL_HOST'];
-const sqlDbName = process.env['SQL_DB_NAME'];
-const user = process.env['SQL_ADMIN_USER'];
-const password = process.env['SQL_ADMIN_PASSWORD'];
+const sqlHost = process.env['SQL_HOST'] || process.env['PGHOST'];
+const sqlDbName = process.env['SQL_DB_NAME'] || process.env['PGDATABASE'];
+const user = process.env['SQL_ADMIN_USER'] || process.env['SQL_USER'] || process.env['PGUSER'];
+const password = process.env['SQL_ADMIN_PASSWORD'] || process.env['SQL_PASSWORD'] || process.env['PGPASSWORD'];
 
 if (!databaseUrl) {
   if (!sqlHost) throw new Error('DATABASE_URL or SQL_HOST must be set in environment variables.');

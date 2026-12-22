@@ -8,4 +8,4 @@ cmds = ["npm install --include=dev --legacy-peer-deps"]
 cmds = ["npm run build"]
 
 [start]
-cmd = "npx tsx server.ts"
+cmd = "npm run start:easypanel"

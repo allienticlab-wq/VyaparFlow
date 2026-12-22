@@ -34,6 +34,7 @@ export async function restoreSession(): Promise<SessionUser | null> {
   try {
     const resp = await fetch('/api/auth/me', {
       credentials: 'same-origin',
+      cache: 'no-store',
       headers: { 'X-Requested-With': 'VyaparFlow' },
     });
     if (!resp.ok) {
@@ -65,11 +66,28 @@ export async function restoreSession(): Promise<SessionUser | null> {
 }
 
 export async function fetchSetupStatus(): Promise<SetupStatusResponse> {
-  const resp = await fetch('/api/auth/setup-status', { credentials: 'same-origin' });
-  if (!resp.ok) {
-    return { setupRequired: false, adminExists: true };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const resp = await fetch(`/api/auth/setup-status?t=${Date.now()}`, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (resp.ok) {
+        return (await resp.json()) as SetupStatusResponse;
+      }
+      if (resp.status >= 500 && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        continue;
+      }
+      return { setupRequired: false, adminExists: true };
+    } catch {
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+        continue;
+      }
+    }
   }
-  return (await resp.json()) as SetupStatusResponse;
+  return { setupRequired: false, adminExists: true };
 }
 
 export interface AdminSetupPayload {

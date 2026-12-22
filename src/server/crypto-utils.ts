@@ -6,7 +6,8 @@ function getSessionSigningKey(): Buffer {
   const envKey =
     process.env['SESSION_SECRET'] ||
     process.env['SQL_PASSWORD'] ||
-    process.env['PGPASSWORD'];
+    process.env['PGPASSWORD'] ||
+    process.env['DATABASE_URL'];
   if (envKey) {
     return crypto.createHash('sha256').update(`vf-session:${envKey}`).digest();
   }
@@ -18,7 +19,8 @@ function getIntegrationEncryptionKey(): Buffer {
     process.env['INTEGRATION_ENCRYPTION_KEY'] ||
     process.env['SQL_PASSWORD'] ||
     process.env['PGPASSWORD'] ||
-    process.env['SESSION_SECRET'];
+    process.env['SESSION_SECRET'] ||
+    process.env['DATABASE_URL'];
   if (envKey) {
     return crypto.createHash('sha256').update(`vf-secrets:${envKey}`).digest();
   }

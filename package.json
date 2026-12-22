@@ -14,7 +14,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "db:reset": "tsx src/server/easypanel-reset.ts --force"
+    "db:reset": "tsx src/server/easypanel-reset.ts --force",
+    "start:easypanel": "sh -c \"npx drizzle-kit push --config=src/db/drizzle.config.ts --force || true; exec npx tsx server.ts\""
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

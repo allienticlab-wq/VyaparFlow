@@ -79,6 +79,14 @@ async function bootstrapServer() {
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
+  // Never cache authentication or initial setup status responses
+  app.use('/api/auth', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+  });
+
   // Sliding-window rate limiters for auth & public endpoints
   app.use('/api/auth', createRateLimiter(30, 60_000));
   app.use('/api/public', createRateLimiter(90, 60_000));
@@ -116,6 +124,22 @@ async function bootstrapServer() {
   });
 
   if (!isProd) {
+    // Self-unregister any stale dev service worker so fresh bundles always load cleanly
+    app.get(['/dev-sw.js', '/sw.js'], (_req, res) => {
+      res.type('application/javascript');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+  })());
+});
+`);
+    });
+
     // Serve a WebSocket-free /@vite/client shim when HMR is disabled so browsers
     // inside Cloud Run / iframe proxies never emit "[vite] Error: WebSocket closed without opened."
     app.get('/@vite/client', (_req, res) => {
