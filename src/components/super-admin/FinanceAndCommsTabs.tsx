@@ -624,6 +624,8 @@ export const LogsTab: React.FC<{ mode: 'audit' | 'errors' }> = ({ mode }) => {
 export const GlobalSettingsTab: React.FC = () => {
   const [settings, setSettings] = useState<Record<string, unknown> | null>(null);
   const [saving, setSaving] = useState(false);
+  const [testEmailTo, setTestEmailTo] = useState('');
+  const [testingEmail, setTestingEmail] = useState(false);
 
   const load = useCallback(async () => {
     const resp = await authFetch('/api/super-admin/settings');
@@ -650,6 +652,25 @@ export const GlobalSettingsTab: React.FC = () => {
       toast.error(err instanceof Error ? err.message : 'Save error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestEmail = async () => {
+    setTestingEmail(true);
+    try {
+      const resp = await authFetch('/api/super-admin/settings/test-email', {
+        method: 'POST',
+        body: JSON.stringify({ recipientEmail: testEmailTo.trim() || undefined }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!resp.ok || data.ok === false) {
+        throw new Error(data.message || data.error || 'Test email failed');
+      }
+      toast.success(data.message || 'Test email dispatched.');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Test email failed');
+    } finally {
+      setTestingEmail(false);
     }
   };
 
@@ -789,10 +810,58 @@ export const GlobalSettingsTab: React.FC = () => {
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">Email Provider</label>
             <Select value={String(settings['emailProvider'] ?? 'sandbox')} onChange={(e) => setSettings({ ...settings, emailProvider: e.target.value })}>
               <option value="sandbox">Sandbox Simulator</option>
+              <option value="zoho_cpaas">Zoho CPaaS (ZeptoMail API)</option>
               <option value="smtp">Custom SMTP</option>
               <option value="resend">Resend API</option>
             </Select>
           </div>
+          {String(settings['emailProvider'] ?? '') === 'zoho_cpaas' && (
+            <>
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400">Zoho CPaaS Region</label>
+                <Select
+                  value={String(settings['zohoCpaasRegion'] ?? 'in')}
+                  onChange={(e) => setSettings({ ...settings, zohoCpaasRegion: e.target.value })}
+                >
+                  <option value="in">India (api.zeptomail.in)</option>
+                  <option value="com">Global CPaaS (cpaas.zoho.com)</option>
+                  <option value="zeptomail_com">US ZeptoMail (api.zeptomail.com)</option>
+                  <option value="eu">Europe (api.zeptomail.eu)</option>
+                  <option value="au">Australia (api.zeptomail.com.au)</option>
+                  <option value="ca">Canada (api.zeptomail.ca)</option>
+                  <option value="jp">Japan (api.zeptomail.jp)</option>
+                </Select>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Zoho CPaaS Send Mail Token ({settings['hasZohoCpaasApiKey'] ? `Saved ${String(settings['zohoCpaasApiKeyMasked'] || '')}` : 'Not set'})
+                </label>
+                <Input
+                  type="password"
+                  value={String(settings['zohoCpaasApiKey'] ?? '')}
+                  placeholder="Leave blank to keep current token"
+                  onChange={(e) => setSettings({ ...settings, zohoCpaasApiKey: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400">Verified From Email</label>
+                <Input
+                  type="email"
+                  value={String(settings['zohoCpaasFromEmail'] ?? '')}
+                  placeholder="no-reply@vyaparflow.allienticlab.in"
+                  onChange={(e) => setSettings({ ...settings, zohoCpaasFromEmail: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400">Sender Name</label>
+                <Input
+                  value={String(settings['zohoCpaasFromName'] ?? '')}
+                  placeholder="VyaparFlow GST"
+                  onChange={(e) => setSettings({ ...settings, zohoCpaasFromName: e.target.value })}
+                />
+              </div>
+            </>
+          )}
           <div>
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">SMTP Host</label>
             <Input value={String(settings['smtpHost'] ?? '')} onChange={(e) => setSettings({ ...settings, smtpHost: e.target.value })} />
@@ -842,6 +911,21 @@ export const GlobalSettingsTab: React.FC = () => {
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">SMS API Key ({settings['hasSmsKey'] ? 'Saved' : 'Not set'})</label>
             <Input type="password" value={String(settings['smsApiKey'] ?? '')} placeholder="Leave blank to keep current" onChange={(e) => setSettings({ ...settings, smsApiKey: e.target.value })} />
           </div>
+        </div>
+        <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-end gap-3">
+          <div className="flex-1 min-w-[220px]">
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-400">Verify Active Email Provider (Save first)</label>
+            <Input
+              type="email"
+              value={testEmailTo}
+              placeholder="Recipient email (defaults to your admin email)"
+              onChange={(e) => setTestEmailTo(e.target.value)}
+            />
+          </div>
+          <Button type="button" variant="outline" size="sm" disabled={testingEmail} onClick={handleTestEmail}>
+            <Send className="h-3.5 w-3.5" />
+            <span>{testingEmail ? 'Sending...' : 'Send Test Email'}</span>
+          </Button>
         </div>
       </Card>
 

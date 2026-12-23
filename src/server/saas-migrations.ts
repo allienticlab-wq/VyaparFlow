@@ -278,6 +278,10 @@ export async function ensureSaasSchemaAndSeed(): Promise<void> {
         ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS payglocal_merchant_id text NOT NULL DEFAULT '';
         ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS payglocal_api_key_enc text NOT NULL DEFAULT '';
         ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS payglocal_webhook_secret_enc text NOT NULL DEFAULT '';
+        ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS zoho_cpaas_region text NOT NULL DEFAULT 'in';
+        ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS zoho_cpaas_api_key_enc text NOT NULL DEFAULT '';
+        ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS zoho_cpaas_from_email text NOT NULL DEFAULT '';
+        ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS zoho_cpaas_from_name text NOT NULL DEFAULT '';
       `);
     } catch (ddlErr) {
       const code = (ddlErr as { code?: string; cause?: { code?: string } })?.cause?.code ?? (ddlErr as { code?: string })?.code;
@@ -345,6 +349,10 @@ export async function ensureSaasSchemaAndSeed(): Promise<void> {
       ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_merchant_id text NOT NULL DEFAULT '';
       ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_api_key_enc text NOT NULL DEFAULT '';
       ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_webhook_secret_enc text NOT NULL DEFAULT '';
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS zoho_cpaas_region text NOT NULL DEFAULT 'in';
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS zoho_cpaas_api_key_enc text NOT NULL DEFAULT '';
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS zoho_cpaas_from_email text NOT NULL DEFAULT '';
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS zoho_cpaas_from_name text NOT NULL DEFAULT '';
 
       CREATE TABLE IF NOT EXISTS feature_registry (
         id serial PRIMARY KEY,

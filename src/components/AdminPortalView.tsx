@@ -67,13 +67,17 @@ export const AdminPortalView: React.FC<{
     payglocalMerchantId: '',
     payglocalApiKey: '',
     payglocalWebhookSecret: '',
-    emailProvider: 'sandbox' as 'sandbox' | 'smtp' | 'resend',
+    emailProvider: 'sandbox' as 'sandbox' | 'smtp' | 'resend' | 'zoho_cpaas',
     smtpHost: '',
     smtpPort: 587,
     smtpUser: '',
     smtpPass: '',
     smtpFrom: '',
     resendApiKey: '',
+    zohoCpaasRegion: 'in' as 'in' | 'com' | 'zeptomail_com' | 'eu' | 'au' | 'ca' | 'jp',
+    zohoCpaasApiKey: '',
+    zohoCpaasFromEmail: '',
+    zohoCpaasFromName: '',
     irpEnabled: true,
     irpMode: 'sandbox' as 'sandbox' | 'live',
     irpClientId: '',
@@ -204,6 +208,10 @@ export const AdminPortalView: React.FC<{
         smtpPass: '',
         smtpFrom: intg.smtpFrom ?? '',
         resendApiKey: '',
+        zohoCpaasRegion: intg.zohoCpaasRegion ?? 'in',
+        zohoCpaasApiKey: '',
+        zohoCpaasFromEmail: intg.zohoCpaasFromEmail ?? '',
+        zohoCpaasFromName: intg.zohoCpaasFromName ?? '',
         irpEnabled: intg.irpEnabled,
         irpMode: intg.irpMode,
         irpClientId: intg.irpClientId ?? '',
@@ -237,6 +245,9 @@ export const AdminPortalView: React.FC<{
         smtpPort: Number(apiForm.smtpPort) || 587,
         smtpUser: apiForm.smtpUser,
         smtpFrom: apiForm.smtpFrom,
+        zohoCpaasRegion: apiForm.zohoCpaasRegion,
+        zohoCpaasFromEmail: apiForm.zohoCpaasFromEmail,
+        zohoCpaasFromName: apiForm.zohoCpaasFromName,
         irpEnabled: apiForm.irpEnabled,
         irpMode: apiForm.irpMode,
         irpClientId: apiForm.irpClientId,
@@ -248,6 +259,7 @@ export const AdminPortalView: React.FC<{
       if (apiForm.payglocalWebhookSecret.trim()) payload['payglocalWebhookSecret'] = apiForm.payglocalWebhookSecret.trim();
       if (apiForm.smtpPass.trim()) payload['smtpPass'] = apiForm.smtpPass.trim();
       if (apiForm.resendApiKey.trim()) payload['resendApiKey'] = apiForm.resendApiKey.trim();
+      if (apiForm.zohoCpaasApiKey.trim()) payload['zohoCpaasApiKey'] = apiForm.zohoCpaasApiKey.trim();
       if (apiForm.irpClientSecret.trim()) payload['irpClientSecret'] = apiForm.irpClientSecret.trim();
 
       const resp = await authFetch('/api/admin/integrations', {
@@ -527,7 +539,14 @@ export const AdminPortalView: React.FC<{
             {
               title: 'Email Delivery',
               ready: integrations.emailProvider !== 'sandbox',
-              sub: integrations.emailProvider === 'smtp' ? 'Custom SMTP Configured' : integrations.emailProvider === 'resend' ? 'Resend API Configured' : 'Default Cloud Mailer',
+              sub:
+                integrations.emailProvider === 'zoho_cpaas'
+                  ? 'Zoho CPaaS API Configured'
+                  : integrations.emailProvider === 'smtp'
+                    ? 'Custom SMTP Configured'
+                    : integrations.emailProvider === 'resend'
+                      ? 'Resend API Configured'
+                      : 'Default Cloud Mailer',
             },
             {
               title: 'NIC IRP E-Invoicing',
@@ -1032,15 +1051,76 @@ export const AdminPortalView: React.FC<{
                 <Select
                   value={apiForm.emailProvider}
                   onChange={(e) =>
-                    setApiForm({ ...apiForm, emailProvider: e.target.value as 'sandbox' | 'smtp' | 'resend' })
+                    setApiForm({ ...apiForm, emailProvider: e.target.value as 'sandbox' | 'smtp' | 'resend' | 'zoho_cpaas' })
                   }
-                  className="w-44 h-8 text-xs"
+                  className="w-52 h-8 text-xs"
                 >
                   <option value="sandbox">Default Cloud Mailer</option>
+                  <option value="zoho_cpaas">Zoho CPaaS (ZeptoMail API)</option>
                   <option value="smtp">Custom SMTP</option>
                   <option value="resend">Resend API</option>
                 </Select>
               </div>
+
+              {apiForm.emailProvider === 'zoho_cpaas' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-xs text-slate-500 dark:text-slate-400">Zoho CPaaS Region</label>
+                    <Select
+                      value={apiForm.zohoCpaasRegion}
+                      onChange={(e) =>
+                        setApiForm({
+                          ...apiForm,
+                          zohoCpaasRegion: e.target.value as 'in' | 'com' | 'zeptomail_com' | 'eu' | 'au' | 'ca' | 'jp',
+                        })
+                      }
+                      className="mt-1 text-xs"
+                    >
+                      <option value="in">India (api.zeptomail.in)</option>
+                      <option value="com">Global CPaaS (cpaas.zoho.com)</option>
+                      <option value="zeptomail_com">US ZeptoMail (api.zeptomail.com)</option>
+                      <option value="eu">Europe (api.zeptomail.eu)</option>
+                      <option value="au">Australia (api.zeptomail.com.au)</option>
+                      <option value="ca">Canada (api.zeptomail.ca)</option>
+                      <option value="jp">Japan (api.zeptomail.jp)</option>
+                    </Select>
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <label>Send Mail Token</label>
+                      {integrations.hasZohoCpaasApiKey && (
+                        <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">{integrations.zohoCpaasApiKeyMasked}</span>
+                      )}
+                    </div>
+                    <Input
+                      type={showSecrets ? 'text' : 'password'}
+                      value={apiForm.zohoCpaasApiKey}
+                      onChange={(e) => setApiForm({ ...apiForm, zohoCpaasApiKey: e.target.value })}
+                      placeholder={integrations.hasZohoCpaasApiKey ? 'Keep existing token' : 'Zoho-enczapikey ...'}
+                      className="mt-1 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-slate-500 dark:text-slate-400">Verified From Email</label>
+                    <Input
+                      type="email"
+                      value={apiForm.zohoCpaasFromEmail}
+                      onChange={(e) => setApiForm({ ...apiForm, zohoCpaasFromEmail: e.target.value })}
+                      placeholder="no-reply@vyaparflow.allienticlab.in"
+                      className="mt-1 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs text-slate-500 dark:text-slate-400">Sender Name</label>
+                    <Input
+                      value={apiForm.zohoCpaasFromName}
+                      onChange={(e) => setApiForm({ ...apiForm, zohoCpaasFromName: e.target.value })}
+                      placeholder="VyaparFlow GST"
+                      className="mt-1 text-xs"
+                    />
+                  </div>
+                </div>
+              )}
 
               {apiForm.emailProvider === 'smtp' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

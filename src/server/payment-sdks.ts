@@ -1,8 +1,9 @@
 import crypto from 'crypto';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { orgIntegrations } from '../db/schema.ts';
+import { orgIntegrations, platformSettings } from '../db/schema.ts';
 import { decryptSecret, maskSecret } from './crypto-utils.ts';
+import { normalizeZohoCpaasRegion, type ZohoCpaasRegion } from './zoho-cpaas.ts';
 
 export type InstantGatewayProvider = 'payu' | 'zoho_payments' | 'payglocal';
 
@@ -21,13 +22,17 @@ export interface ResolvedOrgIntegrations {
   payglocalMerchantId: string;
   payglocalApiKey: string;
   payglocalWebhookSecret: string;
-  emailProvider: 'sandbox' | 'smtp' | 'resend';
+  emailProvider: 'sandbox' | 'smtp' | 'resend' | 'zoho_cpaas';
   smtpHost: string;
   smtpPort: number;
   smtpUser: string;
   smtpPass: string;
   smtpFrom: string;
   resendApiKey: string;
+  zohoCpaasRegion: ZohoCpaasRegion;
+  zohoCpaasApiKey: string;
+  zohoCpaasFromEmail: string;
+  zohoCpaasFromName: string;
   irpEnabled: boolean;
   irpMode: 'sandbox' | 'live';
   irpClientId: string;
@@ -67,7 +72,7 @@ export interface MaskedOrgIntegrations {
   payglocalApiKeyMasked: string;
   hasPayglocalWebhookSecret: boolean;
   payglocalWebhookSecretMasked: string;
-  emailProvider: 'sandbox' | 'smtp' | 'resend';
+  emailProvider: 'sandbox' | 'smtp' | 'resend' | 'zoho_cpaas';
   smtpHost: string;
   smtpPort: number;
   smtpUser: string;
@@ -76,6 +81,11 @@ export interface MaskedOrgIntegrations {
   smtpFrom: string;
   hasResendApiKey: boolean;
   resendApiKeyMasked: string;
+  zohoCpaasRegion: ZohoCpaasRegion;
+  hasZohoCpaasApiKey: boolean;
+  zohoCpaasApiKeyMasked: string;
+  zohoCpaasFromEmail: string;
+  zohoCpaasFromName: string;
   irpEnabled: boolean;
   irpMode: 'sandbox' | 'live';
   irpClientId: string;
@@ -112,26 +122,88 @@ export function isInstantGatewayMode(raw: unknown): raw is InstantGatewayProvide
 }
 
 export async function getResolvedOrgIntegrations(orgId: number): Promise<ResolvedOrgIntegrations> {
-  const [row] = await db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId));
+  const [[row], [pRow]] = await Promise.all([
+    db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId)),
+    db.select().from(platformSettings).limit(1).catch(() => []),
+  ]);
 
-  const payuMerchantKey = row?.payuMerchantKey || process.env['PAYU_MERCHANT_KEY'] || '';
-  const payuMerchantSalt = decryptSecret(row?.payuMerchantSaltEnc || '') || process.env['PAYU_MERCHANT_SALT'] || '';
-  const zohoAccountId = row?.zohoAccountId || process.env['ZOHO_PAYMENTS_ACCOUNT_ID'] || '';
-  const zohoApiKey = decryptSecret(row?.zohoApiKeyEnc || '') || process.env['ZOHO_PAYMENTS_API_KEY'] || '';
+  const payuMerchantKey = row?.payuMerchantKey || pRow?.payuMerchantKey || process.env['PAYU_MERCHANT_KEY'] || '';
+  const payuMerchantSalt =
+    decryptSecret(row?.payuMerchantSaltEnc || '') ||
+    decryptSecret(pRow?.payuMerchantSaltEnc || '') ||
+    process.env['PAYU_MERCHANT_SALT'] ||
+    '';
+  const zohoAccountId = row?.zohoAccountId || pRow?.zohoAccountId || process.env['ZOHO_PAYMENTS_ACCOUNT_ID'] || '';
+  const zohoApiKey =
+    decryptSecret(row?.zohoApiKeyEnc || '') ||
+    decryptSecret(pRow?.zohoApiKeyEnc || '') ||
+    process.env['ZOHO_PAYMENTS_API_KEY'] ||
+    '';
   const zohoWebhookSecret =
-    decryptSecret(row?.zohoWebhookSecretEnc || '') || process.env['ZOHO_PAYMENTS_WEBHOOK_SECRET'] || '';
+    decryptSecret(row?.zohoWebhookSecretEnc || '') ||
+    decryptSecret(pRow?.zohoWebhookSecretEnc || '') ||
+    process.env['ZOHO_PAYMENTS_WEBHOOK_SECRET'] ||
+    '';
 
-  const payglocalMerchantId = row?.payglocalMerchantId || process.env['PAYGLOCAL_MERCHANT_ID'] || '';
-  const payglocalApiKey = decryptSecret(row?.payglocalApiKeyEnc || '') || process.env['PAYGLOCAL_API_KEY'] || '';
+  const payglocalMerchantId =
+    row?.payglocalMerchantId || pRow?.payglocalMerchantId || process.env['PAYGLOCAL_MERCHANT_ID'] || '';
+  const payglocalApiKey =
+    decryptSecret(row?.payglocalApiKeyEnc || '') ||
+    decryptSecret(pRow?.payglocalApiKeyEnc || '') ||
+    process.env['PAYGLOCAL_API_KEY'] ||
+    '';
   const payglocalWebhookSecret =
-    decryptSecret(row?.payglocalWebhookSecretEnc || '') || process.env['PAYGLOCAL_WEBHOOK_SECRET'] || '';
+    decryptSecret(row?.payglocalWebhookSecretEnc || '') ||
+    decryptSecret(pRow?.payglocalWebhookSecretEnc || '') ||
+    process.env['PAYGLOCAL_WEBHOOK_SECRET'] ||
+    '';
 
-  const smtpHost = row?.smtpHost || process.env['SMTP_HOST'] || '';
-  const smtpPort = row?.smtpPort || Number(process.env['SMTP_PORT'] || 587);
-  const smtpUser = row?.smtpUser || process.env['SMTP_USER'] || '';
-  const smtpPass = decryptSecret(row?.smtpPassEnc || '') || process.env['SMTP_PASS'] || '';
-  const smtpFrom = row?.smtpFrom || process.env['SMTP_FROM'] || '';
-  const resendApiKey = decryptSecret(row?.resendApiKeyEnc || '') || process.env['RESEND_API_KEY'] || '';
+  const smtpHost = row?.smtpHost || pRow?.smtpHost || process.env['SMTP_HOST'] || '';
+  const smtpPort = row?.smtpPort || pRow?.smtpPort || Number(process.env['SMTP_PORT'] || 587);
+  const smtpUser = row?.smtpUser || pRow?.smtpUser || process.env['SMTP_USER'] || '';
+  const smtpPass =
+    decryptSecret(row?.smtpPassEnc || '') ||
+    decryptSecret(pRow?.smtpPassEnc || '') ||
+    process.env['SMTP_PASS'] ||
+    '';
+  const smtpFrom = row?.smtpFrom || pRow?.smtpFrom || process.env['SMTP_FROM'] || '';
+  const resendApiKey =
+    decryptSecret(row?.resendApiKeyEnc || '') ||
+    decryptSecret(pRow?.resendApiKeyEnc || '') ||
+    process.env['RESEND_API_KEY'] ||
+    '';
+
+  const zohoCpaasRegion = normalizeZohoCpaasRegion(
+    row?.zohoCpaasApiKeyEnc || row?.zohoCpaasFromEmail
+      ? row?.zohoCpaasRegion
+      : pRow?.zohoCpaasRegion || process.env['ZOHO_CPAAS_REGION'] || 'in',
+  );
+  const zohoCpaasApiKey =
+    decryptSecret(row?.zohoCpaasApiKeyEnc || '') ||
+    decryptSecret(pRow?.zohoCpaasApiKeyEnc || '') ||
+    process.env['ZOHO_CPAAS_API_KEY'] ||
+    '';
+  const zohoCpaasFromEmail =
+    row?.zohoCpaasFromEmail || pRow?.zohoCpaasFromEmail || process.env['ZOHO_CPAAS_FROM_EMAIL'] || smtpFrom || '';
+  const zohoCpaasFromName =
+    row?.zohoCpaasFromName || pRow?.zohoCpaasFromName || process.env['ZOHO_CPAAS_FROM_NAME'] || pRow?.platformName || 'VyaparFlow GST';
+
+  const explicitOrgProvider = row?.emailProvider;
+  const explicitPlatformProvider = pRow?.emailProvider;
+  const isKnownProvider = (v: unknown): v is 'smtp' | 'resend' | 'zoho_cpaas' =>
+    v === 'smtp' || v === 'resend' || v === 'zoho_cpaas';
+
+  const resolvedEmailProvider: 'sandbox' | 'smtp' | 'resend' | 'zoho_cpaas' = isKnownProvider(explicitOrgProvider)
+    ? explicitOrgProvider
+    : isKnownProvider(explicitPlatformProvider)
+      ? explicitPlatformProvider
+      : zohoCpaasApiKey && zohoCpaasFromEmail
+        ? 'zoho_cpaas'
+        : resendApiKey
+          ? 'resend'
+          : smtpHost && smtpUser && smtpPass
+            ? 'smtp'
+            : 'sandbox';
 
   const irpClientId = row?.irpClientId || process.env['IRP_CLIENT_ID'] || '';
   const irpClientSecret = decryptSecret(row?.irpClientSecretEnc || '') || process.env['IRP_CLIENT_SECRET'] || '';
@@ -161,20 +233,17 @@ export async function getResolvedOrgIntegrations(orgId: number): Promise<Resolve
     payglocalMerchantId,
     payglocalApiKey,
     payglocalWebhookSecret,
-    emailProvider:
-      row?.emailProvider === 'smtp' || row?.emailProvider === 'resend'
-        ? row.emailProvider
-        : resendApiKey
-          ? 'resend'
-          : smtpHost && smtpUser && smtpPass
-            ? 'smtp'
-            : 'sandbox',
+    emailProvider: resolvedEmailProvider,
     smtpHost,
     smtpPort,
     smtpUser,
     smtpPass,
     smtpFrom,
     resendApiKey,
+    zohoCpaasRegion,
+    zohoCpaasApiKey,
+    zohoCpaasFromEmail,
+    zohoCpaasFromName,
     irpEnabled: row?.irpEnabled ?? true,
     irpMode: row?.irpMode === 'live' ? 'live' : 'sandbox',
     irpClientId,
@@ -229,6 +298,11 @@ export async function getMaskedOrgIntegrations(orgId: number): Promise<MaskedOrg
     smtpFrom: r.smtpFrom,
     hasResendApiKey: Boolean(r.resendApiKey),
     resendApiKeyMasked: maskSecret(r.resendApiKey),
+    zohoCpaasRegion: r.zohoCpaasRegion,
+    hasZohoCpaasApiKey: Boolean(r.zohoCpaasApiKey),
+    zohoCpaasApiKeyMasked: maskSecret(r.zohoCpaasApiKey),
+    zohoCpaasFromEmail: r.zohoCpaasFromEmail,
+    zohoCpaasFromName: r.zohoCpaasFromName,
     irpEnabled: r.irpEnabled,
     irpMode: r.irpMode,
     irpClientId: r.irpClientId,

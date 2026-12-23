@@ -26,6 +26,7 @@ import {
   shouldSendReminderForInvoice,
 } from '../shared/scheduler-utils.ts';
 import { getResolvedOrgIntegrations } from './payment-sdks.ts';
+import { sendZohoCpaasEmail } from './zoho-cpaas.ts';
 
 function sanitizeHeader(val: string): string {
   return val.replace(/[\r\n]+/g, ' ').trim();
@@ -73,13 +74,13 @@ export async function dispatchEmail(params: {
     </div>
   `;
 
-  let provider: 'smtp' | 'resend' | 'sandbox' = 'sandbox';
+  let provider: 'smtp' | 'resend' | 'zoho_cpaas' | 'sandbox' = 'sandbox';
   let providerMessageId = `sbx_${crypto.randomBytes(8).toString('hex')}`;
   let status: 'sent' | 'delivered' | 'failed' = 'delivered';
   let errorMessage = '';
 
   const integrations = await getResolvedOrgIntegrations(params.orgId);
-  const resendKey = integrations.emailProvider === 'resend' || (!integrations.smtpHost && integrations.resendApiKey)
+  const resendKey = integrations.emailProvider === 'resend' || (!integrations.smtpHost && !integrations.zohoCpaasApiKey && integrations.resendApiKey)
     ? integrations.resendApiKey
     : '';
   const smtpHost = integrations.smtpHost;
@@ -89,7 +90,27 @@ export async function dispatchEmail(params: {
   const smtpFrom = integrations.smtpFrom || 'billing@vyaparflow.allienticlab.in';
 
   try {
-    if (integrations.emailProvider === 'resend' && resendKey) {
+    if (integrations.emailProvider === 'zoho_cpaas' && integrations.zohoCpaasApiKey) {
+      provider = 'zoho_cpaas';
+      const result = await sendZohoCpaasEmail({
+        region: integrations.zohoCpaasRegion,
+        apiKey: integrations.zohoCpaasApiKey,
+        fromEmail: integrations.zohoCpaasFromEmail || smtpFrom,
+        fromName: params.senderName || integrations.zohoCpaasFromName || 'VyaparFlow GST',
+        to: safeRecipient,
+        cc: safeCc || undefined,
+        bcc: safeBcc || undefined,
+        replyTo: safeReplyTo || undefined,
+        subject: safeSubject,
+        htmlBody: wrappedHtml,
+        clientReference: trackingId,
+      });
+      if (!result.ok) {
+        throw new Error(result.error || 'Zoho CPaaS email dispatch failed');
+      }
+      providerMessageId = result.messageId || providerMessageId;
+      status = 'sent';
+    } else if (integrations.emailProvider === 'resend' && resendKey) {
       provider = 'resend';
       const resp = await fetch('https://api.resend.com/emails', {
         method: 'POST',

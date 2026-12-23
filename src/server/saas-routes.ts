@@ -56,6 +56,7 @@ import {
   getEffectiveEntitlements,
 } from './entitlements.ts';
 import { ensureUserSeeded } from './seed.ts';
+import { sendPlatformEmail } from './saas-mailer.ts';
 
 async function logPlatformAudit(
   req: AuthRequest,
@@ -1854,6 +1855,11 @@ export function createSaasRouter(): Router {
       smtpPassMasked: s.smtpPassEnc ? maskSecret('configured-secret') : '',
       smtpFrom: s.smtpFrom,
       hasResendApiKey: Boolean(s.resendApiKeyEnc),
+      zohoCpaasRegion: s.zohoCpaasRegion || 'in',
+      hasZohoCpaasApiKey: Boolean(s.zohoCpaasApiKeyEnc),
+      zohoCpaasApiKeyMasked: s.zohoCpaasApiKeyEnc ? maskSecret('configured-secret') : '',
+      zohoCpaasFromEmail: s.zohoCpaasFromEmail || '',
+      zohoCpaasFromName: s.zohoCpaasFromName || '',
       payuEnabled: s.payuEnabled,
       payuMode: s.payuMode,
       payuMerchantKey: s.payuMerchantKey,
@@ -1897,13 +1903,17 @@ export function createSaasRouter(): Router {
       termsUrl: z.string().max(300).optional(),
       privacyUrl: z.string().max(300).optional(),
       dataRetentionDays: z.number().int().min(30).max(36500).optional(),
-      emailProvider: z.enum(['sandbox', 'smtp', 'resend']).optional(),
+      emailProvider: z.enum(['sandbox', 'smtp', 'resend', 'zoho_cpaas']).optional(),
       smtpHost: z.string().max(200).optional(),
       smtpPort: z.number().int().min(1).max(65535).optional(),
       smtpUser: z.string().max(200).optional(),
       smtpPass: z.string().max(500).optional(),
       smtpFrom: z.string().max(200).optional(),
       resendApiKey: z.string().max(500).optional(),
+      zohoCpaasRegion: z.enum(['in', 'com', 'zeptomail_com', 'eu', 'au', 'ca', 'jp']).optional(),
+      zohoCpaasApiKey: z.string().max(500).optional(),
+      zohoCpaasFromEmail: z.string().max(200).optional(),
+      zohoCpaasFromName: z.string().max(120).optional(),
       payuEnabled: z.boolean().optional(),
       payuMode: z.enum(['sandbox', 'live']).optional(),
       payuMerchantKey: z.string().max(200).optional(),
@@ -1936,16 +1946,18 @@ export function createSaasRouter(): Router {
       'registrationEnabled', 'requireEmailVerification', 'defaultPlanId', 'defaultTrialDays',
       'defaultGraceDays', 'maintenanceMode', 'maintenanceMessage', 'termsUrl', 'privacyUrl',
       'dataRetentionDays', 'emailProvider', 'smtpHost', 'smtpPort', 'smtpUser', 'smtpFrom',
+      'zohoCpaasRegion', 'zohoCpaasFromEmail', 'zohoCpaasFromName',
       'payuEnabled', 'payuMode', 'payuMerchantKey', 'zohoEnabled', 'zohoMode', 'zohoAccountId',
       'payglocalEnabled', 'payglocalMode', 'payglocalMerchantId',
       'whatsappProvider', 'smsProvider',
     ] as const;
     for (const k of plainFields) {
-      if (d[k] !== undefined) patch[k] = d[k];
+      if (d[k] !== undefined) patch[k] = typeof d[k] === 'string' ? (d[k] as string).trim() : d[k];
     }
     const encMap: Array<[string | undefined, string]> = [
       [d.smtpPass, 'smtpPassEnc'],
       [d.resendApiKey, 'resendApiKeyEnc'],
+      [d.zohoCpaasApiKey, 'zohoCpaasApiKeyEnc'],
       [d.payuMerchantSalt, 'payuMerchantSaltEnc'],
       [d.zohoApiKey, 'zohoApiKeyEnc'],
       [d.zohoWebhookSecret, 'zohoWebhookSecretEnc'],
@@ -1962,6 +1974,34 @@ export function createSaasRouter(): Router {
     await db.update(platformSettings).set(patch).where(eq(platformSettings.singletonKey, 'default'));
     await logPlatformAudit(req, 'PLATFORM_SETTINGS_UPDATED', 'platform_settings', 'default', { keys: Object.keys(patch) });
     res.json({ ok: true });
+  });
+
+  router.post('/super-admin/settings/test-email', requireAuth, requirePlatformAdmin, async (req: AuthRequest, res: Response) => {
+    const schema = z.object({ recipientEmail: z.string().trim().email().optional() });
+    const parsed = schema.safeParse(req.body ?? {});
+    const to = (parsed.success && parsed.data.recipientEmail) || req.user?.email || '';
+    if (!to) {
+      res.status(400).json({ error: 'Enter a valid recipient email address for the test.' });
+      return;
+    }
+    const log = await sendPlatformEmail({
+      recipientEmail: to,
+      subject: 'VyaparFlow — Email Provider Test',
+      bodyHtml: `<p>Your global email configuration is connected and working.</p><p>Dispatched to <strong>${to.replace(/[<>&"']/g, '')}</strong> at ${new Date().toISOString()}.</p>`,
+      templateEvent: 'super_admin_email_test',
+    });
+    if (!log) {
+      res.status(500).json({ ok: false, error: 'Platform admin workspace not found.' });
+      return;
+    }
+    res.json({
+      ok: log.status !== 'failed',
+      provider: log.provider,
+      message:
+        log.status === 'failed'
+          ? `Email test failed (${log.provider.toUpperCase()}): ${log.errorMessage}`
+          : `Test email dispatched via ${log.provider.toUpperCase()} to ${to}.`,
+    });
   });
 
   // Safe platform JSON backup export (no secret hashes or keys)

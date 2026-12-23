@@ -123,7 +123,7 @@ export interface OrgIntegrationsInfo {
   payglocalApiKeyMasked?: string;
   hasPayglocalWebhookSecret?: boolean;
   payglocalWebhookSecretMasked?: string;
-  emailProvider: 'sandbox' | 'smtp' | 'resend';
+  emailProvider: 'sandbox' | 'smtp' | 'resend' | 'zoho_cpaas';
   smtpHost?: string;
   smtpPort?: number;
   smtpUser?: string;
@@ -132,6 +132,11 @@ export interface OrgIntegrationsInfo {
   smtpFrom?: string;
   hasResendApiKey?: boolean;
   resendApiKeyMasked?: string;
+  zohoCpaasRegion?: 'in' | 'com' | 'zeptomail_com' | 'eu' | 'au' | 'ca' | 'jp';
+  hasZohoCpaasApiKey?: boolean;
+  zohoCpaasApiKeyMasked?: string;
+  zohoCpaasFromEmail?: string;
+  zohoCpaasFromName?: string;
   irpEnabled: boolean;
   irpMode: 'sandbox' | 'live';
   irpClientId?: string;

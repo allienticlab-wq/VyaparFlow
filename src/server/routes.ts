@@ -2561,18 +2561,27 @@ export function createApiRouter(): Router {
       smtpFrom: masked.smtpFrom,
       hasResendApiKey: masked.hasResendApiKey,
       resendApiKeyMasked: masked.resendApiKeyMasked,
+      zohoCpaasRegion: masked.zohoCpaasRegion,
+      hasZohoCpaasApiKey: masked.hasZohoCpaasApiKey,
+      zohoCpaasApiKeyMasked: masked.zohoCpaasApiKeyMasked,
+      zohoCpaasFromEmail: masked.zohoCpaasFromEmail,
+      zohoCpaasFromName: masked.zohoCpaasFromName,
     });
   });
 
   router.put('/org/email-settings', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
-      emailProvider: z.enum(['sandbox', 'smtp', 'resend']).optional(),
+      emailProvider: z.enum(['sandbox', 'smtp', 'resend', 'zoho_cpaas']).optional(),
       smtpHost: z.string().max(200).optional(),
       smtpPort: z.number().int().min(1).max(65535).optional(),
       smtpUser: z.string().max(200).optional(),
       smtpPass: z.string().max(300).optional(),
       smtpFrom: z.string().max(200).optional(),
       resendApiKey: z.string().max(300).optional(),
+      zohoCpaasRegion: z.enum(['in', 'com', 'zeptomail_com', 'eu', 'au', 'ca', 'jp']).optional(),
+      zohoCpaasApiKey: z.string().max(500).optional(),
+      zohoCpaasFromEmail: z.string().max(200).optional(),
+      zohoCpaasFromName: z.string().max(120).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -2592,6 +2601,13 @@ export function createApiRouter(): Router {
       smtpFrom: d.smtpFrom !== undefined ? d.smtpFrom.trim() : existing?.smtpFrom ?? '',
       resendApiKeyEnc:
         d.resendApiKey && !d.resendApiKey.includes('••') ? encryptSecret(d.resendApiKey.trim()) : existing?.resendApiKeyEnc ?? '',
+      zohoCpaasRegion: d.zohoCpaasRegion ?? existing?.zohoCpaasRegion ?? 'in',
+      zohoCpaasApiKeyEnc:
+        d.zohoCpaasApiKey && !d.zohoCpaasApiKey.includes('••')
+          ? encryptSecret(d.zohoCpaasApiKey.trim())
+          : existing?.zohoCpaasApiKeyEnc ?? '',
+      zohoCpaasFromEmail: d.zohoCpaasFromEmail !== undefined ? d.zohoCpaasFromEmail.trim() : existing?.zohoCpaasFromEmail ?? '',
+      zohoCpaasFromName: d.zohoCpaasFromName !== undefined ? d.zohoCpaasFromName.trim() : existing?.zohoCpaasFromName ?? '',
       updatedAt: new Date(),
     };
     if (existing) {
@@ -2602,6 +2618,7 @@ export function createApiRouter(): Router {
     await logAudit(req, orgId, 'ORG_EMAIL_SETTINGS_UPDATED', 'org_integrations', orgId, {
       emailProvider: values.emailProvider,
       smtpHost: values.smtpHost,
+      zohoCpaasRegion: values.zohoCpaasRegion,
     });
     const masked = await getMaskedOrgIntegrations(orgId);
     res.json({
@@ -2614,6 +2631,11 @@ export function createApiRouter(): Router {
       smtpFrom: masked.smtpFrom,
       hasResendApiKey: masked.hasResendApiKey,
       resendApiKeyMasked: masked.resendApiKeyMasked,
+      zohoCpaasRegion: masked.zohoCpaasRegion,
+      hasZohoCpaasApiKey: masked.hasZohoCpaasApiKey,
+      zohoCpaasApiKeyMasked: masked.zohoCpaasApiKeyMasked,
+      zohoCpaasFromEmail: masked.zohoCpaasFromEmail,
+      zohoCpaasFromName: masked.zohoCpaasFromName,
     });
   });
 
@@ -2661,13 +2683,17 @@ export function createApiRouter(): Router {
       payglocalMerchantId: z.string().optional(),
       payglocalApiKey: z.string().optional(),
       payglocalWebhookSecret: z.string().optional(),
-      emailProvider: z.enum(['sandbox', 'smtp', 'resend']).optional(),
+      emailProvider: z.enum(['sandbox', 'smtp', 'resend', 'zoho_cpaas']).optional(),
       smtpHost: z.string().optional(),
       smtpPort: z.number().int().positive().optional(),
       smtpUser: z.string().optional(),
       smtpPass: z.string().optional(),
       smtpFrom: z.string().optional(),
       resendApiKey: z.string().optional(),
+      zohoCpaasRegion: z.enum(['in', 'com', 'zeptomail_com', 'eu', 'au', 'ca', 'jp']).optional(),
+      zohoCpaasApiKey: z.string().max(500).optional(),
+      zohoCpaasFromEmail: z.string().max(200).optional(),
+      zohoCpaasFromName: z.string().max(120).optional(),
       irpEnabled: z.boolean().optional(),
       irpMode: z.enum(['sandbox', 'live']).optional(),
       irpClientId: z.string().optional(),
@@ -2726,6 +2752,13 @@ export function createApiRouter(): Router {
         d.resendApiKey && !d.resendApiKey.includes('••')
           ? encryptSecret(d.resendApiKey.trim())
           : existing?.resendApiKeyEnc ?? '',
+      zohoCpaasRegion: d.zohoCpaasRegion ?? existing?.zohoCpaasRegion ?? 'in',
+      zohoCpaasApiKeyEnc:
+        d.zohoCpaasApiKey && !d.zohoCpaasApiKey.includes('••')
+          ? encryptSecret(d.zohoCpaasApiKey.trim())
+          : existing?.zohoCpaasApiKeyEnc ?? '',
+      zohoCpaasFromEmail: d.zohoCpaasFromEmail !== undefined ? d.zohoCpaasFromEmail.trim() : existing?.zohoCpaasFromEmail ?? '',
+      zohoCpaasFromName: d.zohoCpaasFromName !== undefined ? d.zohoCpaasFromName.trim() : existing?.zohoCpaasFromName ?? '',
       irpEnabled: d.irpEnabled ?? existing?.irpEnabled ?? true,
       irpMode: d.irpMode ?? existing?.irpMode ?? 'sandbox',
       irpClientId: d.irpClientId !== undefined ? d.irpClientId.trim() : existing?.irpClientId ?? '',

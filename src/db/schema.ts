@@ -671,13 +671,17 @@ export const orgIntegrations = pgTable('org_integrations', {
   payglocalMerchantId: text('payglocal_merchant_id').notNull().default(''),
   payglocalApiKeyEnc: text('payglocal_api_key_enc').notNull().default(''),
   payglocalWebhookSecretEnc: text('payglocal_webhook_secret_enc').notNull().default(''),
-  emailProvider: text('email_provider').notNull().default('sandbox'), // sandbox | smtp | resend
+  emailProvider: text('email_provider').notNull().default('sandbox'), // sandbox | smtp | resend | zoho_cpaas
   smtpHost: text('smtp_host').notNull().default(''),
   smtpPort: integer('smtp_port').notNull().default(587),
   smtpUser: text('smtp_user').notNull().default(''),
   smtpPassEnc: text('smtp_pass_enc').notNull().default(''),
   smtpFrom: text('smtp_from').notNull().default(''),
   resendApiKeyEnc: text('resend_api_key_enc').notNull().default(''),
+  zohoCpaasRegion: text('zoho_cpaas_region').notNull().default('in'),
+  zohoCpaasApiKeyEnc: text('zoho_cpaas_api_key_enc').notNull().default(''),
+  zohoCpaasFromEmail: text('zoho_cpaas_from_email').notNull().default(''),
+  zohoCpaasFromName: text('zoho_cpaas_from_name').notNull().default(''),
   irpEnabled: boolean('irp_enabled').notNull().default(true),
   irpMode: text('irp_mode').notNull().default('sandbox'), // sandbox | live
   irpClientId: text('irp_client_id').notNull().default(''),
@@ -781,13 +785,17 @@ export const platformSettings = pgTable('platform_settings', {
   privacyUrl: text('privacy_url').notNull().default(''),
   dataRetentionDays: integer('data_retention_days').notNull().default(2555),
   // Encrypted gateway & messaging credentials stored server-side only
-  emailProvider: text('email_provider').notNull().default('sandbox'), // sandbox | smtp | resend
+  emailProvider: text('email_provider').notNull().default('sandbox'), // sandbox | smtp | resend | zoho_cpaas
   smtpHost: text('smtp_host').notNull().default(''),
   smtpPort: integer('smtp_port').notNull().default(587),
   smtpUser: text('smtp_user').notNull().default(''),
   smtpPassEnc: text('smtp_pass_enc').notNull().default(''),
   smtpFrom: text('smtp_from').notNull().default(''),
   resendApiKeyEnc: text('resend_api_key_enc').notNull().default(''),
+  zohoCpaasRegion: text('zoho_cpaas_region').notNull().default('in'),
+  zohoCpaasApiKeyEnc: text('zoho_cpaas_api_key_enc').notNull().default(''),
+  zohoCpaasFromEmail: text('zoho_cpaas_from_email').notNull().default(''),
+  zohoCpaasFromName: text('zoho_cpaas_from_name').notNull().default(''),
   payuEnabled: boolean('payu_enabled').notNull().default(false),
   payuMode: text('payu_mode').notNull().default('sandbox'), // sandbox | live
   payuMerchantKey: text('payu_merchant_key').notNull().default(''),
