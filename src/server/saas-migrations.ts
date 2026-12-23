@@ -252,16 +252,13 @@ export async function ensureSaasSchemaAndSeed(): Promise<void> {
         ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS payglocal_merchant_id text NOT NULL DEFAULT '';
         ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS payglocal_api_key_enc text NOT NULL DEFAULT '';
         ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS payglocal_webhook_secret_enc text NOT NULL DEFAULT '';
-
-        ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_enabled boolean NOT NULL DEFAULT false;
-        ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_mode text NOT NULL DEFAULT 'sandbox';
-        ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_merchant_id text NOT NULL DEFAULT '';
-        ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_api_key_enc text NOT NULL DEFAULT '';
-        ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_webhook_secret_enc text NOT NULL DEFAULT '';
       `);
     } catch (ddlErr) {
       const code = (ddlErr as { code?: string; cause?: { code?: string } })?.cause?.code ?? (ddlErr as { code?: string })?.code;
-      if (code !== '42501') throw ddlErr;
+      if (code !== '42501' && code !== '42P01') throw ddlErr;
+      if (code === '42P01') {
+        console.warn('[SaaS Schema] Base tables not found yet; run drizzle-kit push to initialize schema.');
+      }
     }
 
     // 2. Create normalized SaaS tables if they do not already exist
@@ -309,8 +306,19 @@ export async function ensureSaasSchemaAndSeed(): Promise<void> {
         whatsapp_api_key_enc text NOT NULL DEFAULT '',
         sms_provider text NOT NULL DEFAULT 'none',
         sms_api_key_enc text NOT NULL DEFAULT '',
+        payglocal_enabled boolean NOT NULL DEFAULT false,
+        payglocal_mode text NOT NULL DEFAULT 'sandbox',
+        payglocal_merchant_id text NOT NULL DEFAULT '',
+        payglocal_api_key_enc text NOT NULL DEFAULT '',
+        payglocal_webhook_secret_enc text NOT NULL DEFAULT '',
         updated_at timestamp NOT NULL DEFAULT now()
       );
+
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_enabled boolean NOT NULL DEFAULT false;
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_mode text NOT NULL DEFAULT 'sandbox';
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_merchant_id text NOT NULL DEFAULT '';
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_api_key_enc text NOT NULL DEFAULT '';
+      ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS payglocal_webhook_secret_enc text NOT NULL DEFAULT '';
 
       CREATE TABLE IF NOT EXISTS feature_registry (
         id serial PRIMARY KEY,

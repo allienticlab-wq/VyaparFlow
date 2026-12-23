@@ -634,7 +634,11 @@ export function createApiRouter(): Router {
         adminExists,
       });
     } catch (err) {
-      console.error('Setup status error:', err);
+      const pgErr = err as { code?: string; cause?: { code?: string }; message?: string };
+      console.error('Setup status error:', {
+        code: pgErr?.cause?.code || pgErr?.code || 'UNKNOWN',
+        message: pgErr?.message || String(err),
+      });
       res.status(500).json({ error: 'Unable to check setup status' });
     }
   });

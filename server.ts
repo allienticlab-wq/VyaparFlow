@@ -1,4 +1,4 @@
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -11,8 +11,6 @@ import { ensureAdminFromEnv, runStartupResetAndMasterBootstrap } from './src/ser
 import { ensureSaasSchemaAndSeed } from './src/server/saas-migrations.ts';
 import { createSaasRouter, startSaasLifecycleScheduler, stopSaasLifecycleScheduler } from './src/server/saas-routes.ts';
 import { createApiRouter } from './src/server/routes.ts';
-
-dotenv.config();
 
 interface RateBucket {
   count: number;
