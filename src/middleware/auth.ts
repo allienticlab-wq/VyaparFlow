@@ -57,7 +57,12 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
 function isSecureRequest(req: Request): boolean {
   if (req.secure) return true;
   const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0]?.trim().toLowerCase();
-  return proto === 'https';
+  if (proto === 'https') return true;
+  const fwdSsl = String(req.headers['x-forwarded-ssl'] || '').trim().toLowerCase();
+  if (fwdSsl === 'on') return true;
+  const cfVisitor = String(req.headers['cf-visitor'] || '');
+  if (cfVisitor.includes('"https"')) return true;
+  return false;
 }
 
 export function setSessionCookie(req: Request, res: Response, token: string): void {

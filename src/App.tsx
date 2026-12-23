@@ -121,6 +121,7 @@ const AuthenticatedApp: React.FC<{
   const [authReady, setAuthReady] = useState(false);
   const [setupRequired, setSetupRequired] = useState<boolean>(false);
   const [setupChecked, setSetupChecked] = useState<boolean>(false);
+  const [setupStatusError, setSetupStatusError] = useState<boolean>(false);
   const initialParams = new URLSearchParams(window.location.search);
   const initialResetToken = initialParams.get('resetToken') || '';
   const [resetToken, setResetToken] = useState<string>(initialResetToken);
@@ -169,9 +170,11 @@ const AuthenticatedApp: React.FC<{
       fetchSetupStatus()
         .then((st) => {
           setSetupRequired(Boolean(st.setupRequired));
+          setSetupStatusError(Boolean(st.error));
         })
         .catch(() => {
           setSetupRequired(false);
+          setSetupStatusError(true);
         }),
     ]).finally(() => {
       setAuthReady(true);
@@ -237,8 +240,11 @@ const AuthenticatedApp: React.FC<{
       fetchSetupStatus()
         .then((st) => {
           setSetupRequired(Boolean(st.setupRequired));
+          setSetupStatusError(Boolean(st.error));
         })
-        .catch(() => {});
+        .catch(() => {
+          setSetupStatusError(true);
+        });
     }
   }, [sessionUser]);
 
@@ -291,10 +297,28 @@ const AuthenticatedApp: React.FC<{
         </>
       );
     }
+    const setupErrorBanner = setupStatusError ? (
+      <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:border-amber-900 dark:text-amber-100 flex items-center justify-center gap-3">
+        <span>Unable to reach the database to check account setup status.</span>
+        <button
+          type="button"
+          className="font-semibold underline underline-offset-2 cursor-pointer"
+          onClick={() => {
+            void fetchSetupStatus().then((st) => {
+              setSetupRequired(Boolean(st.setupRequired));
+              setSetupStatusError(Boolean(st.error));
+            });
+          }}
+        >
+          Retry
+        </button>
+      </div>
+    ) : null;
     if (authPage === 'signin') {
       return (
         <>
           <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+          {setupErrorBanner}
           <UserSignInPage
             resetToken={resetToken}
             onClearResetToken={() => {
@@ -325,6 +349,7 @@ const AuthenticatedApp: React.FC<{
     return (
       <>
         <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+        {setupErrorBanner}
         <CommercialLandingPage
           onOpenSignIn={() => setAuthPage('signin')}
           onOpenSignup={(prefill) => {

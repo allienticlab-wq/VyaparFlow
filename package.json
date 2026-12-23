@@ -15,7 +15,8 @@
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "db:reset": "tsx src/server/easypanel-reset.ts --force",
-    "start:easypanel": "sh -c \"npx drizzle-kit push --config=src/db/drizzle.config.ts --force || true; exec npx tsx server.ts\""
+    "admin:sync": "tsx src/server/easypanel-reset.ts --sync-admin",
+    "start:easypanel": "sh -c \"npx drizzle-kit push --config=src/db/drizzle.config.ts --force || echo '[Startup] drizzle-kit push skipped or returned non-zero; continuing server boot.'; exec npx tsx server.ts\""
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

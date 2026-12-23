@@ -4,7 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { eq, sql } from 'drizzle-orm';
 import { db, pool } from '../db/index.ts';
-import { hashPassword } from './crypto-utils.ts';
+import { hashPassword, verifyPassword } from './crypto-utils.ts';
 import { ensureUserSeeded } from './seed.ts';
 import {
   auditLogs,
@@ -104,44 +104,53 @@ export async function wipeAllDatabaseData(): Promise<void> {
   });
 }
 
+export interface StartupBootstrapOptions {
+  forceWipe?: boolean;
+  skipAdminSync?: boolean;
+}
+
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  let val = raw.trim();
+  if (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 /**
  * Executed on server startup (local & EasyPanel hosted server):
- * Runs a one-time full clean wipe ('easypanel_clean_wipe_v2') — or forced wipe
- * whenever EASYPANEL_RESET_DB=true — removing all legacy admin & demo data so
- * fresh installations prompt cleanly for initial Admin creation.
+ * - Only wipes database data when EASYPANEL_RESET_DB=true (or CLI --force) is explicitly set.
+ * - Optionally syncs the Platform Admin account when ADMIN_EMAIL & ADMIN_PASSWORD are provided.
  */
-export async function runStartupResetAndMasterBootstrap(options?: { forceWipe?: boolean }): Promise<void> {
+export async function runStartupResetAndMasterBootstrap(options?: StartupBootstrapOptions): Promise<void> {
   const maxAttempts = 3;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const forceEnv = process.env['EASYPANEL_RESET_DB']?.trim().toLowerCase() === 'true';
+      const forceEnv = cleanEnvValue(process.env['EASYPANEL_RESET_DB']).toLowerCase() === 'true';
       const forceWipe = Boolean(options?.forceWipe || forceEnv);
 
-      let canTrackInDb = true;
-      let alreadyWiped = false;
-
-      try {
-        await pool.query(`
-          CREATE TABLE IF NOT EXISTS system_bootstrap_runs (
-            migration_key TEXT PRIMARY KEY,
-            executed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-          )
-        `);
-        const existingRun = await pool.query<{ migration_key: string }>(
-          'SELECT migration_key FROM system_bootstrap_runs WHERE migration_key = $1 LIMIT 1',
-          [WIPE_MIGRATION_KEY],
-        );
-        alreadyWiped = (existingRun.rowCount ?? 0) > 0;
-      } catch (err) {
-        const pgCode = (err as { code?: string })?.code;
-        if (pgCode === '42501' || pgCode === '42P01') {
-          canTrackInDb = false;
-        } else {
-          throw err;
+      if (forceWipe) {
+        let canTrackInDb = true;
+        try {
+          await pool.query(`
+            CREATE TABLE IF NOT EXISTS system_bootstrap_runs (
+              migration_key TEXT PRIMARY KEY,
+              executed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+          `);
+        } catch (err) {
+          const pgCode = (err as { code?: string })?.code;
+          if (pgCode === '42501' || pgCode === '42P01') {
+            canTrackInDb = false;
+          } else {
+            throw err;
+          }
         }
-      }
 
-      if (forceWipe || (canTrackInDb && !alreadyWiped)) {
         await wipeAllDatabaseData();
         if (canTrackInDb) {
           await pool.query(
@@ -151,12 +160,12 @@ export async function runStartupResetAndMasterBootstrap(options?: { forceWipe?: 
             [WIPE_MIGRATION_KEY],
           );
         }
-        console.log(
-          `[EasyPanel Reset] Database wiped clean (${forceWipe ? 'forced' : 'one-time hosted reset ' + WIPE_MIGRATION_KEY}).`,
-        );
+        console.log('[EasyPanel Reset] Database wiped clean (explicit EASYPANEL_RESET_DB=true / --force).');
       }
 
-      await ensureAdminFromEnv();
+      if (!options?.skipAdminSync) {
+        await ensureAdminFromEnv();
+      }
       return;
     } catch (err) {
       if (attempt < maxAttempts) {
@@ -168,60 +177,107 @@ export async function runStartupResetAndMasterBootstrap(options?: { forceWipe?: 
   }
 }
 
-async function ensureAdminFromEnv(): Promise<void> {
-  const adminEmail = process.env['ADMIN_EMAIL']?.trim().toLowerCase();
-  const adminPassword = process.env['ADMIN_PASSWORD'];
-  if (!adminEmail || !adminPassword || adminPassword.length < 6) {
-    return;
+export async function ensureAdminFromEnv(): Promise<'created' | 'updated' | 'unchanged' | 'skipped'> {
+  const adminEmail = cleanEnvValue(process.env['ADMIN_EMAIL']).toLowerCase();
+  const adminPassword = cleanEnvValue(process.env['ADMIN_PASSWORD']);
+
+  if (!adminEmail && !adminPassword) {
+    return 'skipped';
   }
-  const existingAdmins = await db
-    .select({ id: users.id })
+  if (!adminEmail || !adminPassword) {
+    console.warn(
+      '[Startup Bootstrap] Both ADMIN_EMAIL and ADMIN_PASSWORD must be set to configure the Platform Admin from environment variables.',
+    );
+    return 'skipped';
+  }
+  if (adminPassword.length < 6) {
+    console.warn(
+      '[Startup Bootstrap] ADMIN_PASSWORD must be at least 6 characters; skipping env admin configuration.',
+    );
+    return 'skipped';
+  }
+
+  const adminName = cleanEnvValue(process.env['ADMIN_NAME']) || 'Platform Admin';
+  const businessName = cleanEnvValue(process.env['ADMIN_BUSINESS_NAME']) || 'VyaparFlow Admin';
+
+  const [existingUser] = await db
+    .select()
     .from(users)
-    .where(eq(users.isPlatformAdmin, true))
+    .where(sql`lower(${users.email}) = ${adminEmail}`)
     .limit(1);
-  if (existingAdmins.length > 0) {
-    return;
+
+  if (existingUser) {
+    const passwordMatches = Boolean(
+      existingUser.passwordHash && verifyPassword(adminPassword, existingUser.passwordHash),
+    );
+    const needsRoleOrStatus = !existingUser.isPlatformAdmin || !existingUser.isActive;
+    const needsEmailNormalize = existingUser.email !== adminEmail;
+
+    if (!passwordMatches || needsRoleOrStatus || needsEmailNormalize) {
+      const patch: Partial<typeof users.$inferInsert> = {
+        email: adminEmail,
+        isPlatformAdmin: true,
+        isActive: true,
+      };
+      if (!passwordMatches) {
+        patch.passwordHash = hashPassword(adminPassword);
+      }
+      if (!existingUser.name) {
+        patch.name = adminName;
+      }
+
+      await db.update(users).set(patch).where(eq(users.id, existingUser.id));
+
+      if (!passwordMatches) {
+        await pool
+          .query('UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [
+            existingUser.id,
+          ])
+          .catch(() => {});
+      }
+
+      await ensureUserSeeded(existingUser.id, adminEmail, existingUser.name || adminName, {
+        businessName,
+        planId: 'enterprise',
+        billingCycle: 'annual',
+        isPlatformAdmin: true,
+      });
+
+      console.log(`[Startup Bootstrap] Platform Admin synced from env for ${adminEmail}`);
+      return 'updated';
+    }
+
+    await ensureUserSeeded(existingUser.id, adminEmail, existingUser.name || adminName, {
+      businessName,
+      planId: 'enterprise',
+      billingCycle: 'annual',
+      isPlatformAdmin: true,
+    });
+    console.log(`[Startup Bootstrap] Platform Admin already matches env for ${adminEmail}`);
+    return 'unchanged';
   }
 
-  const adminName = process.env['ADMIN_NAME']?.trim() || 'Platform Admin';
-  const businessName = process.env['ADMIN_BUSINESS_NAME']?.trim() || 'VyaparFlow Admin';
   const passHash = hashPassword(adminPassword);
+  const [adminUser] = await db
+    .insert(users)
+    .values({
+      uid: `adm_${crypto.randomBytes(10).toString('hex')}`,
+      email: adminEmail,
+      name: adminName,
+      passwordHash: passHash,
+      isPlatformAdmin: true,
+      isActive: true,
+    })
+    .returning();
 
-  const [existingUser] = await db.select().from(users).where(eq(users.email, adminEmail));
-  const adminUser = existingUser
-    ? (
-        await db
-          .update(users)
-          .set({
-            name: adminName,
-            passwordHash: passHash,
-            isPlatformAdmin: true,
-            isActive: true,
-          })
-          .where(eq(users.id, existingUser.id))
-          .returning()
-      )[0]!
-    : (
-        await db
-          .insert(users)
-          .values({
-            uid: `adm_${crypto.randomBytes(10).toString('hex')}`,
-            email: adminEmail,
-            name: adminName,
-            passwordHash: passHash,
-            isPlatformAdmin: true,
-            isActive: true,
-          })
-          .returning()
-      )[0]!;
-
-  await ensureUserSeeded(adminUser.id, adminUser.email, adminUser.name, {
+  await ensureUserSeeded(adminUser!.id, adminUser!.email, adminUser!.name, {
     businessName,
     planId: 'enterprise',
     billingCycle: 'annual',
     isPlatformAdmin: true,
   });
-  console.log(`[Startup Bootstrap] Platform Admin configured from env for ${adminUser.email}`);
+  console.log(`[Startup Bootstrap] Platform Admin created from env for ${adminUser!.email}`);
+  return 'created';
 }
 
 const isCliEntry =
@@ -229,8 +285,15 @@ const isCliEntry =
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isCliEntry) {
+  const syncAdminOnly = process.argv.includes('--sync-admin');
   const force = process.argv.includes('--force');
-  runStartupResetAndMasterBootstrap({ forceWipe: force })
+  const job = syncAdminOnly
+    ? ensureAdminFromEnv().then((result) => {
+        console.log('[Admin Sync] Result:', result);
+      })
+    : runStartupResetAndMasterBootstrap({ forceWipe: force });
+
+  job
     .then(async () => {
       const [uCount, orgCount, invCount] = await Promise.all([
         pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM users'),

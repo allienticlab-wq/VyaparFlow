@@ -7,7 +7,7 @@ import { errorLogs } from './src/db/schema.ts';
 import { startEmailScheduler, stopEmailScheduler } from './src/server/mailer.ts';
 import { startRecurringScheduler, stopRecurringScheduler } from './src/server/recurring-scheduler.ts';
 import { startRenewalScheduler, stopRenewalScheduler } from './src/server/saas-mailer.ts';
-import { runStartupResetAndMasterBootstrap } from './src/server/easypanel-reset.ts';
+import { ensureAdminFromEnv, runStartupResetAndMasterBootstrap } from './src/server/easypanel-reset.ts';
 import { ensureSaasSchemaAndSeed } from './src/server/saas-migrations.ts';
 import { createSaasRouter, startSaasLifecycleScheduler, stopSaasLifecycleScheduler } from './src/server/saas-routes.ts';
 import { createApiRouter } from './src/server/routes.ts';
@@ -58,13 +58,18 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 }
 
 async function bootstrapServer() {
-  const bootstrapReady = runStartupResetAndMasterBootstrap()
+  const bootstrapReady = runStartupResetAndMasterBootstrap({ skipAdminSync: true })
     .catch((err) => {
-      console.error('[Startup Bootstrap Warning] Reset/bootstrap skipped or deferred:', err);
+      console.error('[Startup Bootstrap Warning] Reset skipped or deferred:', err);
     })
     .then(() =>
       ensureSaasSchemaAndSeed().catch((err) => {
         console.error('[SaaS Schema & Seed Warning] Deferred:', err);
+      }),
+    )
+    .then(() =>
+      ensureAdminFromEnv().catch((err) => {
+        console.error('[Startup Bootstrap Warning] Env admin sync skipped or deferred:', err);
       }),
     );
 

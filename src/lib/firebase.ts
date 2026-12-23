@@ -9,6 +9,7 @@ export interface SessionUser {
 export interface SetupStatusResponse {
   setupRequired: boolean;
   adminExists: boolean;
+  error?: boolean;
 }
 
 // Active user metadata held in JS memory; persistent auth lives in an HttpOnly cookie set by the server
@@ -79,7 +80,7 @@ export async function fetchSetupStatus(): Promise<SetupStatusResponse> {
         await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
         continue;
       }
-      return { setupRequired: false, adminExists: true };
+      return { setupRequired: false, adminExists: true, error: true };
     } catch {
       if (attempt < 2) {
         await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
@@ -87,7 +88,7 @@ export async function fetchSetupStatus(): Promise<SetupStatusResponse> {
       }
     }
   }
-  return { setupRequired: false, adminExists: true };
+  return { setupRequired: false, adminExists: true, error: true };
 }
 
 export interface AdminSetupPayload {

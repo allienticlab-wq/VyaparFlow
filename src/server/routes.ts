@@ -678,7 +678,11 @@ export function createApiRouter(): Router {
           return null;
         }
         const passHash = hashPassword(parsed.data.password);
-        const [existingUser] = await tx.select().from(users).where(eq(users.email, normalizedEmail));
+        const [existingUser] = await tx
+          .select()
+          .from(users)
+          .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+          .limit(1);
         if (existingUser) {
           const [updated] = await tx
             .update(users)
@@ -799,7 +803,11 @@ export function createApiRouter(): Router {
       const passHash = hashPassword(parsed.data.password);
 
       const txResult = await db.transaction(async (tx) => {
-        const [existing] = await tx.select().from(users).where(eq(users.email, normalizedEmail));
+        const [existing] = await tx
+          .select()
+          .from(users)
+          .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+          .limit(1);
         if (existing && existing.passwordHash) {
           return { conflict: true as const };
         }
@@ -986,7 +994,11 @@ export function createApiRouter(): Router {
     const genericMsg = 'If an account matches this email, a password reset link has been sent (valid for 30 minutes).';
     try {
       const normalized = parsed.data.email.trim().toLowerCase();
-      const [userRow] = await db.select().from(users).where(eq(users.email, normalized));
+      const [userRow] = await db
+        .select()
+        .from(users)
+        .where(sql`lower(${users.email}) = ${normalized}`)
+        .limit(1);
       if (!userRow || !userRow.isActive) {
         res.json({ ok: true, message: genericMsg });
         return;
@@ -1065,18 +1077,39 @@ export function createApiRouter(): Router {
     }
     try {
       const normalizedEmail = parsed.data.email.trim().toLowerCase();
-      const [userRow] = await db.select().from(users).where(eq(users.email, normalizedEmail));
-      if (!userRow || !userRow.passwordHash || !verifyPassword(parsed.data.password, userRow.passwordHash)) {
+      const [userRow] = await db
+        .select()
+        .from(users)
+        .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+        .limit(1);
+      if (!userRow) {
+        console.warn(`[Auth Login] No account found for email=${normalizedEmail}`);
+        res.status(401).json({ error: 'Invalid email ID or password.' });
+        return;
+      }
+      if (!userRow.passwordHash || !verifyPassword(parsed.data.password, userRow.passwordHash)) {
+        console.warn(`[Auth Login] Password verification failed for userId=${userRow.id}`);
         res.status(401).json({ error: 'Invalid email ID or password.' });
         return;
       }
       if (!userRow.isActive) {
+        console.warn(`[Auth Login] Deactivated account login attempt for userId=${userRow.id}`);
         res.status(403).json({ error: 'Your account has been deactivated by an Administrator.' });
         return;
       }
 
       await db.update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, userRow.id));
-      await ensureUserSeeded(userRow.id, userRow.email, userRow.name);
+      try {
+        await ensureUserSeeded(userRow.id, userRow.email, userRow.name, {
+          isPlatformAdmin: Boolean(userRow.isPlatformAdmin),
+        });
+      } catch (seedErr) {
+        if (userRow.isPlatformAdmin) {
+          console.error('[Auth Login] Non-fatal workspace seed error for Platform Admin:', seedErr);
+        } else {
+          throw seedErr;
+        }
+      }
 
       const loginSessionId = `sid_${crypto.randomBytes(16).toString('hex')}`;
       await db.insert(userSessions).values({
@@ -1182,7 +1215,7 @@ export function createApiRouter(): Router {
       const [conflictUser] = await db
         .select({ id: users.id })
         .from(users)
-        .where(eq(users.email, normalizedNewEmail))
+        .where(sql`lower(${users.email}) = ${normalizedNewEmail}`)
         .limit(1);
       if (conflictUser && conflictUser.id !== userRow.id) {
         res.status(409).json({ error: 'That Email ID is already registered to another user.' });
