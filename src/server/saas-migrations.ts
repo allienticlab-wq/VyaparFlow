@@ -1,5 +1,8 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { sql } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, pool } from '../db/index.ts';
 import {
   featureRegistry,
   platformSettings,
@@ -225,6 +228,29 @@ let migrationPromise: Promise<void> | null = null;
 export async function ensureSaasSchemaAndSeed(): Promise<void> {
   if (migrationPromise) return migrationPromise;
   migrationPromise = (async () => {
+    // 0. Ensure all core application tables exist (handles fresh EasyPanel/Docker DBs even if drizzle-kit push is skipped)
+    try {
+      const schemaDir = path.dirname(fileURLToPath(import.meta.url));
+      const bootstrapSqlPath = path.resolve(schemaDir, '../db/bootstrap.sql');
+      if (fs.existsSync(bootstrapSqlPath)) {
+        const bootstrapSql = fs.readFileSync(bootstrapSqlPath, 'utf8');
+        await pool.query(bootstrapSql);
+        console.log('[Schema Bootstrap] Verified all base PostgreSQL tables.');
+      }
+    } catch (bootErr) {
+      const pgErr = bootErr as { code?: string; cause?: { code?: string }; message?: string };
+      const code = pgErr?.cause?.code ?? pgErr?.code;
+      if (code === '42501') {
+        console.log('[Schema Bootstrap] Runtime DB role lacks CREATE privilege; skipping auto-DDL.');
+      } else {
+        console.error('[Schema Bootstrap] Error applying bootstrap.sql:', {
+          code: code || 'UNKNOWN',
+          message: pgErr?.message || String(bootErr),
+        });
+        throw bootErr;
+      }
+    }
+
     // 1. Additive columns on existing tables (skipped when runtime DB role is not table owner, e.g. Cloud SQL managed app user)
     try {
       await db.execute(sql`
