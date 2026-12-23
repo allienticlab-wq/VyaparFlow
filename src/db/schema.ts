@@ -17,6 +17,9 @@ export const users = pgTable('users', {
   passwordHash: text('password_hash').notNull().default(''),
   isPlatformAdmin: boolean('is_platform_admin').notNull().default(false),
   isActive: boolean('is_active').notNull().default(true),
+  isFlagged: boolean('is_flagged').notNull().default(false),
+  flagReason: text('flag_reason').notNull().default(''),
+  flaggedAt: timestamp('flagged_at'),
   lastLoginAt: timestamp('last_login_at'),
   avatarUrl: text('avatar_url').notNull().default(''),
   alertPrefs: jsonb('alert_prefs')
@@ -60,7 +63,15 @@ export const organizations = pgTable('organizations', {
   signatureName: text('signature_name').notNull().default('Authorised Signatory'),
   invoiceTemplate: text('invoice_template').notNull().default('indigo-executive'),
   reminderConfig: jsonb('reminder_config')
-    .$type<{ enabled: boolean; offsets: number[]; quietHoursStart: number; quietHoursEnd: number; maxPerMinute: number }>()
+    .$type<{
+      enabled: boolean;
+      offsets: number[];
+      quietHoursStart: number;
+      quietHoursEnd: number;
+      maxPerMinute: number;
+      sendHourIst?: number;
+      stopOnPayment?: boolean;
+    }>()
     .notNull()
     .default({ enabled: true, offsets: [-3, 0, 1, 7, 15], quietHoursStart: 21, quietHoursEnd: 8, maxPerMinute: 20 }),
   currenciesConfig: jsonb('currencies_config')
@@ -73,6 +84,11 @@ export const organizations = pgTable('organizations', {
       { code: 'GBP', symbol: '£', rateToInr: 107.4 },
       { code: 'AED', symbol: 'AED', rateToInr: 23.0 },
     ]),
+  status: text('status').notNull().default('active'), // active | suspended | blocked | archived | deletion_requested
+  suspendedReason: text('suspended_reason').notNull().default(''),
+  archivedAt: timestamp('archived_at'),
+  deletionRequestedAt: timestamp('deletion_requested_at'),
+  customLimits: jsonb('custom_limits').$type<Record<string, number>>().notNull().default({}),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -650,6 +666,11 @@ export const orgIntegrations = pgTable('org_integrations', {
   zohoAccountId: text('zoho_account_id').notNull().default(''),
   zohoApiKeyEnc: text('zoho_api_key_enc').notNull().default(''),
   zohoWebhookSecretEnc: text('zoho_webhook_secret_enc').notNull().default(''),
+  payglocalEnabled: boolean('payglocal_enabled').notNull().default(true),
+  payglocalMode: text('payglocal_mode').notNull().default('sandbox'), // sandbox | live
+  payglocalMerchantId: text('payglocal_merchant_id').notNull().default(''),
+  payglocalApiKeyEnc: text('payglocal_api_key_enc').notNull().default(''),
+  payglocalWebhookSecretEnc: text('payglocal_webhook_secret_enc').notNull().default(''),
   emailProvider: text('email_provider').notNull().default('sandbox'), // sandbox | smtp | resend
   smtpHost: text('smtp_host').notNull().default(''),
   smtpPort: integer('smtp_port').notNull().default(587),
@@ -693,6 +714,14 @@ export const subscriptions = pgTable('subscriptions', {
   autoRenew: boolean('auto_renew').notNull().default(true),
   paymentProvider: text('payment_provider').notNull().default('none'), // payu | zoho_payments | none
   lastPaymentRef: text('last_payment_ref').notNull().default(''),
+  planVersion: integer('plan_version').notNull().default(1),
+  graceEndsAt: timestamp('grace_ends_at'),
+  cancelledAt: timestamp('cancelled_at'),
+  cancelAtPeriodEnd: boolean('cancel_at_period_end').notNull().default(false),
+  scheduledPlanId: text('scheduled_plan_id'),
+  scheduledCycle: text('scheduled_cycle'),
+  isComplimentary: boolean('is_complimentary').notNull().default(false),
+  couponCode: text('coupon_code').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -709,14 +738,356 @@ export const subscriptionInvoices = pgTable('subscription_invoices', {
   planId: text('plan_id').notNull(),
   billingCycle: text('billing_cycle').notNull(),
   subtotalInr: doublePrecision('subtotal_inr').notNull(),
+  discountInr: doublePrecision('discount_inr').notNull().default(0),
+  couponCode: text('coupon_code').notNull().default(''),
   gstInr: doublePrecision('gst_inr').notNull(),
   totalInr: doublePrecision('total_inr').notNull(),
+  refundedInr: doublePrecision('refunded_inr').notNull().default(0),
   paymentProvider: text('payment_provider').notNull(),
   gatewayRef: text('gateway_ref').notNull().default(''),
-  status: text('status').notNull().default('paid'), // pending | paid | overdue | cancelled
+  status: text('status').notNull().default('paid'), // pending | paid | failed | overdue | refunded | cancelled
   dueDate: text('due_date').notNull().default(''),
   notes: text('notes').notNull().default(''),
   emailedAt: timestamp('emailed_at'),
   paidAt: timestamp('paid_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+// ==================== MULTI-TENANT SAAS PLATFORM TABLES ====================
+
+export const platformSettings = pgTable('platform_settings', {
+  id: serial('id').primaryKey(),
+  singletonKey: text('singleton_key').notNull().unique().default('default'),
+  platformName: text('platform_name').notNull().default('VyaparFlow GST'),
+  tagline: text('tagline').notNull().default('GST Billing, Inventory & Compliance SaaS'),
+  logoUrl: text('logo_url').notNull().default(''),
+  faviconUrl: text('favicon_url').notNull().default(''),
+  primaryColor: text('primary_color').notNull().default('#4f46e5'),
+  defaultCurrency: text('default_currency').notNull().default('INR'),
+  defaultTimezone: text('default_timezone').notNull().default('Asia/Kolkata'),
+  gstRatePercent: doublePrecision('gst_rate_percent').notNull().default(18),
+  platformGstin: text('platform_gstin').notNull().default(''),
+  legalEntityName: text('legal_entity_name').notNull().default('Allientic Lab Technologies'),
+  supportEmail: text('support_email').notNull().default('support@vyaparflow.in'),
+  supportPhone: text('support_phone').notNull().default(''),
+  registrationEnabled: boolean('registration_enabled').notNull().default(true),
+  requireEmailVerification: boolean('require_email_verification').notNull().default(false),
+  defaultPlanId: text('default_plan_id').notNull().default('free'),
+  defaultTrialDays: integer('default_trial_days').notNull().default(14),
+  defaultGraceDays: integer('default_grace_days').notNull().default(7),
+  maintenanceMode: boolean('maintenance_mode').notNull().default(false),
+  maintenanceMessage: text('maintenance_message').notNull().default('Scheduled maintenance in progress. Please check back shortly.'),
+  termsUrl: text('terms_url').notNull().default(''),
+  privacyUrl: text('privacy_url').notNull().default(''),
+  dataRetentionDays: integer('data_retention_days').notNull().default(2555),
+  // Encrypted gateway & messaging credentials stored server-side only
+  emailProvider: text('email_provider').notNull().default('sandbox'), // sandbox | smtp | resend
+  smtpHost: text('smtp_host').notNull().default(''),
+  smtpPort: integer('smtp_port').notNull().default(587),
+  smtpUser: text('smtp_user').notNull().default(''),
+  smtpPassEnc: text('smtp_pass_enc').notNull().default(''),
+  smtpFrom: text('smtp_from').notNull().default(''),
+  resendApiKeyEnc: text('resend_api_key_enc').notNull().default(''),
+  payuEnabled: boolean('payu_enabled').notNull().default(false),
+  payuMode: text('payu_mode').notNull().default('sandbox'), // sandbox | live
+  payuMerchantKey: text('payu_merchant_key').notNull().default(''),
+  payuMerchantSaltEnc: text('payu_merchant_salt_enc').notNull().default(''),
+  zohoEnabled: boolean('zoho_enabled').notNull().default(false),
+  zohoMode: text('zoho_mode').notNull().default('sandbox'), // sandbox | live
+  zohoAccountId: text('zoho_account_id').notNull().default(''),
+  zohoApiKeyEnc: text('zoho_api_key_enc').notNull().default(''),
+  zohoWebhookSecretEnc: text('zoho_webhook_secret_enc').notNull().default(''),
+  payglocalEnabled: boolean('payglocal_enabled').notNull().default(false),
+  payglocalMode: text('payglocal_mode').notNull().default('sandbox'), // sandbox | live
+  payglocalMerchantId: text('payglocal_merchant_id').notNull().default(''),
+  payglocalApiKeyEnc: text('payglocal_api_key_enc').notNull().default(''),
+  payglocalWebhookSecretEnc: text('payglocal_webhook_secret_enc').notNull().default(''),
+  whatsappProvider: text('whatsapp_provider').notNull().default('none'),
+  whatsappApiKeyEnc: text('whatsapp_api_key_enc').notNull().default(''),
+  smsProvider: text('sms_provider').notNull().default('none'),
+  smsApiKeyEnc: text('sms_api_key_enc').notNull().default(''),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const featureRegistry = pgTable('feature_registry', {
+  id: serial('id').primaryKey(),
+  key: text('key').notNull().unique(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  category: text('category').notNull().default('core'), // core | sales | compliance | operations | channels | platform
+  valueType: text('value_type').notNull().default('boolean'), // boolean | limit
+  defaultLimit: integer('default_limit').notNull().default(-1), // -1 = unlimited
+  limitPeriod: text('limit_period').notNull().default('monthly'), // monthly | daily | yearly | lifetime
+  dependsOn: jsonb('depends_on').$type<string[]>().notNull().default([]),
+  globalEnabled: boolean('global_enabled').notNull().default(true),
+  isQuotaResource: boolean('is_quota_resource').notNull().default(false),
+  sortOrder: integer('sort_order').notNull().default(0),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const saasPlans = pgTable('saas_plans', {
+  id: serial('id').primaryKey(),
+  slug: text('slug').notNull().unique(), // e.g. free | starter | growth | enterprise | custom
+  name: text('name').notNull(),
+  targetAudience: text('target_audience').notNull().default(''),
+  tagline: text('tagline').notNull().default(''),
+  description: text('description').notNull().default(''),
+  currency: text('currency').notNull().default('INR'),
+  monthlyPriceInr: doublePrecision('monthly_price_inr').notNull().default(0),
+  quarterlyPriceInr: doublePrecision('quarterly_price_inr').notNull().default(0),
+  halfYearlyPriceInr: doublePrecision('half_yearly_price_inr').notNull().default(0),
+  annualPriceInr: doublePrecision('annual_price_inr').notNull().default(0),
+  lifetimePriceInr: doublePrecision('lifetime_price_inr').notNull().default(0),
+  setupFeeInr: doublePrecision('setup_fee_inr').notNull().default(0),
+  taxRatePercent: doublePrecision('tax_rate_percent').notNull().default(18),
+  trialDays: integer('trial_days').notNull().default(14),
+  graceDays: integer('grace_days').notNull().default(7),
+  supportLevel: text('support_level').notNull().default('email'), // community | email | priority | dedicated
+  isFree: boolean('is_free').notNull().default(false),
+  isRecommended: boolean('is_recommended').notNull().default(false),
+  isPublic: boolean('is_public').notNull().default(true),
+  status: text('status').notNull().default('active'), // active | draft | archived
+  displayOrder: integer('display_order').notNull().default(0),
+  version: integer('version').notNull().default(1),
+  capabilities: jsonb('capabilities').$type<string[]>().notNull().default([]),
+  limitsJson: jsonb('limits_json').$type<Record<string, number>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const saasPlanVersions = pgTable('saas_plan_versions', {
+  id: serial('id').primaryKey(),
+  planId: integer('plan_id')
+    .references(() => saasPlans.id, { onDelete: 'cascade' })
+    .notNull(),
+  version: integer('version').notNull(),
+  snapshot: jsonb('snapshot').$type<Record<string, unknown>>().notNull().default({}),
+  createdBy: text('created_by').notNull().default('system'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const saasPlanFeatures = pgTable('saas_plan_features', {
+  id: serial('id').primaryKey(),
+  planId: integer('plan_id')
+    .references(() => saasPlans.id, { onDelete: 'cascade' })
+    .notNull(),
+  featureKey: text('feature_key').notNull(),
+  enabled: boolean('enabled').notNull().default(true),
+  limitValue: integer('limit_value').notNull().default(-1), // -1 = unlimited
+  limitPeriod: text('limit_period').notNull().default('monthly'),
+});
+
+export const tenantFeatureOverrides = pgTable('tenant_feature_overrides', {
+  id: serial('id').primaryKey(),
+  orgId: integer('org_id')
+    .references(() => organizations.id, { onDelete: 'cascade' })
+    .notNull(),
+  featureKey: text('feature_key').notNull(),
+  enabled: boolean('enabled').notNull().default(true),
+  limitValue: integer('limit_value'), // null = inherit from plan
+  expiresAt: timestamp('expires_at'),
+  reason: text('reason').notNull().default(''),
+  updatedBy: text('updated_by').notNull().default(''),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const subscriptionHistory = pgTable('subscription_history', {
+  id: serial('id').primaryKey(),
+  orgId: integer('org_id')
+    .references(() => organizations.id, { onDelete: 'cascade' })
+    .notNull(),
+  subscriptionId: integer('subscription_id'),
+  eventType: text('event_type').notNull(), // created | upgraded | downgraded | renewed | trial_extended | cancelled | suspended | reactivated | expired | complimentary
+  fromPlanId: text('from_plan_id').notNull().default(''),
+  toPlanId: text('to_plan_id').notNull().default(''),
+  fromStatus: text('from_status').notNull().default(''),
+  toStatus: text('to_status').notNull().default(''),
+  actorEmail: text('actor_email').notNull().default('system'),
+  notes: text('notes').notNull().default(''),
+  metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const saasAddons = pgTable('saas_addons', {
+  id: serial('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  resourceKey: text('resource_key').notNull().default(''), // e.g. invoicesPerMonth | teamUsers | branches | warehouses | featureKey
+  quotaDelta: integer('quota_delta').notNull().default(0),
+  billingType: text('billing_type').notNull().default('recurring'), // recurring | one_time
+  priceInr: doublePrecision('price_inr').notNull().default(0),
+  currency: text('currency').notNull().default('INR'),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const subscriptionAddons = pgTable('subscription_addons', {
+  id: serial('id').primaryKey(),
+  orgId: integer('org_id')
+    .references(() => organizations.id, { onDelete: 'cascade' })
+    .notNull(),
+  addonId: integer('addon_id')
+    .references(() => saasAddons.id, { onDelete: 'cascade' })
+    .notNull(),
+  quantity: integer('quantity').notNull().default(1),
+  status: text('status').notNull().default('active'), // active | cancelled
+  amountInr: doublePrecision('amount_inr').notNull().default(0),
+  purchasedAt: timestamp('purchased_at').defaultNow().notNull(),
+  expiresAt: timestamp('expires_at'),
+});
+
+export const coupons = pgTable('coupons', {
+  id: serial('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  description: text('description').notNull().default(''),
+  discountType: text('discount_type').notNull().default('percent'), // percent | fixed | trial_days
+  discountValue: doublePrecision('discount_value').notNull().default(0),
+  duration: text('duration').notNull().default('once'), // once | recurring
+  applicablePlanIds: jsonb('applicable_plan_ids').$type<string[]>().notNull().default([]), // empty = all plans
+  minPurchaseInr: doublePrecision('min_purchase_inr').notNull().default(0),
+  maxRedemptions: integer('max_redemptions').notNull().default(0), // 0 = unlimited
+  redeemedCount: integer('redeemed_count').notNull().default(0),
+  validFrom: timestamp('valid_from'),
+  validUntil: timestamp('valid_until'),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const couponRedemptions = pgTable('coupon_redemptions', {
+  id: serial('id').primaryKey(),
+  couponId: integer('coupon_id')
+    .references(() => coupons.id, { onDelete: 'cascade' })
+    .notNull(),
+  orgId: integer('org_id')
+    .references(() => organizations.id, { onDelete: 'cascade' })
+    .notNull(),
+  userId: integer('user_id').references(() => users.id),
+  invoiceId: integer('invoice_id'),
+  discountAppliedInr: doublePrecision('discount_applied_inr').notNull().default(0),
+  redeemedAt: timestamp('redeemed_at').defaultNow().notNull(),
+});
+
+export const announcements = pgTable('announcements', {
+  id: serial('id').primaryKey(),
+  title: text('title').notNull(),
+  message: text('message').notNull(),
+  severity: text('severity').notNull().default('info'), // info | warning | critical | promo
+  targetAudience: text('target_audience').notNull().default('all'), // all | plan | org
+  targetPlanIds: jsonb('target_plan_ids').$type<string[]>().notNull().default([]),
+  targetOrgIds: jsonb('target_org_ids').$type<number[]>().notNull().default([]),
+  ctaLabel: text('cta_label').notNull().default(''),
+  ctaUrl: text('cta_url').notNull().default(''),
+  startsAt: timestamp('starts_at').defaultNow().notNull(),
+  endsAt: timestamp('ends_at'),
+  isActive: boolean('is_active').notNull().default(true),
+  createdBy: text('created_by').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const supportTickets = pgTable('support_tickets', {
+  id: serial('id').primaryKey(),
+  ticketNumber: text('ticket_number').notNull().unique(),
+  orgId: integer('org_id')
+    .references(() => organizations.id, { onDelete: 'cascade' })
+    .notNull(),
+  createdByUserId: integer('created_by_user_id').references(() => users.id),
+  assignedAgentId: integer('assigned_agent_id').references(() => users.id),
+  subject: text('subject').notNull(),
+  category: text('category').notNull().default('billing'), // billing | technical | gst | feature_request | account
+  priority: text('priority').notNull().default('medium'), // low | medium | high | urgent
+  status: text('status').notNull().default('open'), // open | in_progress | waiting | resolved | closed
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const supportMessages = pgTable('support_messages', {
+  id: serial('id').primaryKey(),
+  ticketId: integer('ticket_id')
+    .references(() => supportTickets.id, { onDelete: 'cascade' })
+    .notNull(),
+  senderUserId: integer('sender_user_id').references(() => users.id),
+  senderEmail: text('sender_email').notNull(),
+  senderRole: text('sender_role').notNull().default('customer'), // customer | support | admin
+  body: text('body').notNull(),
+  isInternalNote: boolean('is_internal_note').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const adminNotes = pgTable('admin_notes', {
+  id: serial('id').primaryKey(),
+  orgId: integer('org_id')
+    .references(() => organizations.id, { onDelete: 'cascade' })
+    .notNull(),
+  authorEmail: text('author_email').notNull(),
+  note: text('note').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const platformAuditLogs = pgTable('platform_audit_logs', {
+  id: serial('id').primaryKey(),
+  orgId: integer('org_id'),
+  actorUserId: integer('actor_user_id'),
+  actorEmail: text('actor_email').notNull(),
+  actorRole: text('actor_role').notNull().default('Platform Admin'),
+  action: text('action').notNull(),
+  entityType: text('entity_type').notNull(),
+  entityId: text('entity_id').notNull().default(''),
+  ipAddress: text('ip_address').notNull().default(''),
+  details: jsonb('details').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const errorLogs = pgTable('error_logs', {
+  id: serial('id').primaryKey(),
+  level: text('level').notNull().default('error'), // warn | error | fatal
+  source: text('source').notNull().default('api'),
+  method: text('method').notNull().default(''),
+  path: text('path').notNull().default(''),
+  statusCode: integer('status_code').notNull().default(500),
+  message: text('message').notNull(),
+  userId: integer('user_id'),
+  orgId: integer('org_id'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const userSessions = pgTable('user_sessions', {
+  id: serial('id').primaryKey(),
+  sessionId: text('session_id').notNull().unique(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  ipAddress: text('ip_address').notNull().default(''),
+  userAgent: text('user_agent').notNull().default(''),
+  impersonatedByUserId: integer('impersonated_by_user_id'),
+  impersonatedOrgId: integer('impersonated_org_id'),
+  expiresAt: timestamp('expires_at').notNull(),
+  revokedAt: timestamp('revoked_at'),
+  lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const usageRecords = pgTable('usage_records', {
+  id: serial('id').primaryKey(),
+  orgId: integer('org_id')
+    .references(() => organizations.id, { onDelete: 'cascade' })
+    .notNull(),
+  resourceKey: text('resource_key').notNull(),
+  periodKey: text('period_key').notNull(), // e.g. 2026-12 | 2026-12-22 | lifetime
+  usedCount: integer('used_count').notNull().default(0),
+  warned80: boolean('warned_80').notNull().default(false),
+  warned90: boolean('warned_90').notNull().default(false),
+  warned100: boolean('warned_100').notNull().default(false),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const webhookEvents = pgTable('webhook_events', {
+  id: serial('id').primaryKey(),
+  provider: text('provider').notNull(), // payu | zoho_payments | payglocal
+  eventId: text('event_id').notNull().unique(),
+  eventType: text('event_type').notNull().default(''),
+  status: text('status').notNull().default('processed'), // processed | ignored | failed
+  payloadHash: text('payload_hash').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+

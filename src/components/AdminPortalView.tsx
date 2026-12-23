@@ -62,6 +62,11 @@ export const AdminPortalView: React.FC<{
     zohoAccountId: '',
     zohoApiKey: '',
     zohoWebhookSecret: '',
+    payglocalEnabled: true,
+    payglocalMode: 'sandbox' as 'sandbox' | 'live',
+    payglocalMerchantId: '',
+    payglocalApiKey: '',
+    payglocalWebhookSecret: '',
     emailProvider: 'sandbox' as 'sandbox' | 'smtp' | 'resend',
     smtpHost: '',
     smtpPort: 587,
@@ -132,6 +137,45 @@ export const AdminPortalView: React.FC<{
   const [seriesDrafts, setSeriesDrafts] = useState<Record<number, { prefix: string; nextNumber: number }>>({});
   const [currencies, setCurrencies] = useState(workspace.organization.currenciesConfig ?? []);
   const [auditFilter, setAuditFilter] = useState('');
+  const [payuIpnPanelOpen, setPayuIpnPanelOpen] = useState(false);
+  const [loadingPayuEvents, setLoadingPayuEvents] = useState(false);
+  const [payuWebhookEvents, setPayuWebhookEvents] = useState<
+    Array<{
+      id: number;
+      eventId: string;
+      eventType: string;
+      status: string;
+      payloadHashPrefix: string;
+      createdAt: string;
+    }>
+  >([]);
+
+  const loadPayuWebhookEvents = async () => {
+    setLoadingPayuEvents(true);
+    try {
+      const resp = await authFetch('/api/admin/integrations/payu/webhooks', {
+        orgId: workspace.organization.id,
+      });
+      if (!resp.ok) {
+        throw new Error('Could not load PayU IPN log');
+      }
+      const data = (await resp.json()) as {
+        recentEvents?: Array<{
+          id: number;
+          eventId: string;
+          eventType: string;
+          status: string;
+          payloadHashPrefix: string;
+          createdAt: string;
+        }>;
+      };
+      setPayuWebhookEvents(data.recentEvents ?? []);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to load PayU IPN deliveries');
+    } finally {
+      setLoadingPayuEvents(false);
+    }
+  };
 
   useEffect(() => {
     const intg = workspace.integrations;
@@ -148,6 +192,11 @@ export const AdminPortalView: React.FC<{
         zohoAccountId: intg.zohoAccountId ?? '',
         zohoApiKey: '',
         zohoWebhookSecret: '',
+        payglocalEnabled: intg.payglocalEnabled ?? true,
+        payglocalMode: intg.payglocalMode ?? 'sandbox',
+        payglocalMerchantId: intg.payglocalMerchantId ?? '',
+        payglocalApiKey: '',
+        payglocalWebhookSecret: '',
         emailProvider: intg.emailProvider,
         smtpHost: intg.smtpHost ?? '',
         smtpPort: intg.smtpPort ?? 587,
@@ -180,6 +229,9 @@ export const AdminPortalView: React.FC<{
         zohoEnabled: apiForm.zohoEnabled,
         zohoMode: apiForm.zohoMode,
         zohoAccountId: apiForm.zohoAccountId,
+        payglocalEnabled: apiForm.payglocalEnabled,
+        payglocalMode: apiForm.payglocalMode,
+        payglocalMerchantId: apiForm.payglocalMerchantId,
         emailProvider: apiForm.emailProvider,
         smtpHost: apiForm.smtpHost,
         smtpPort: Number(apiForm.smtpPort) || 587,
@@ -192,6 +244,8 @@ export const AdminPortalView: React.FC<{
       if (apiForm.payuMerchantSalt.trim()) payload['payuMerchantSalt'] = apiForm.payuMerchantSalt.trim();
       if (apiForm.zohoApiKey.trim()) payload['zohoApiKey'] = apiForm.zohoApiKey.trim();
       if (apiForm.zohoWebhookSecret.trim()) payload['zohoWebhookSecret'] = apiForm.zohoWebhookSecret.trim();
+      if (apiForm.payglocalApiKey.trim()) payload['payglocalApiKey'] = apiForm.payglocalApiKey.trim();
+      if (apiForm.payglocalWebhookSecret.trim()) payload['payglocalWebhookSecret'] = apiForm.payglocalWebhookSecret.trim();
       if (apiForm.smtpPass.trim()) payload['smtpPass'] = apiForm.smtpPass.trim();
       if (apiForm.resendApiKey.trim()) payload['resendApiKey'] = apiForm.resendApiKey.trim();
       if (apiForm.irpClientSecret.trim()) payload['irpClientSecret'] = apiForm.irpClientSecret.trim();
@@ -216,7 +270,7 @@ export const AdminPortalView: React.FC<{
     }
   };
 
-  const handleTestSdk = async (target: 'payu' | 'zoho_payments' | 'email' | 'irp') => {
+  const handleTestSdk = async (target: 'payu' | 'zoho_payments' | 'payglocal' | 'email' | 'irp') => {
     setTestingTarget(target);
     try {
       const resp = await authFetch('/api/admin/integrations/test-sdk', {
@@ -440,7 +494,7 @@ export const AdminPortalView: React.FC<{
               Admin Control Center
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Set up and manage PayU &amp; Zoho Payments SDKs, Email &amp; GST IRP APIs, Email/Password user logins, businesses, branches, series, and audit logs.
+              Set up and manage PayU, Zoho Payments &amp; PayGlocal SDKs, Email &amp; GST IRP APIs, Email/Password user logins, businesses, branches, series, and audit logs.
             </p>
           </div>
         </div>
@@ -453,7 +507,7 @@ export const AdminPortalView: React.FC<{
       </Card>
 
       {isAdmin && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
           {[
             {
               title: 'PayU India Payments',
@@ -464,6 +518,11 @@ export const AdminPortalView: React.FC<{
               title: 'Zoho Payments',
               ready: integrations.zohoMode === 'live' && Boolean(integrations.zohoAccountId && integrations.hasZohoApiKey),
               sub: integrations.zohoMode === 'live' ? (integrations.hasZohoApiKey ? 'Live Account Connected' : 'Live Mode — Add API Key') : 'Test Mode Active',
+            },
+            {
+              title: 'PayGlocal',
+              ready: integrations.payglocalMode === 'live' && Boolean(integrations.payglocalMerchantId && integrations.hasPayglocalApiKey),
+              sub: integrations.payglocalMode === 'live' ? (integrations.hasPayglocalApiKey ? 'Live MID & Key Saved' : 'Live Mode — Add Key') : 'Test Mode Active',
             },
             {
               title: 'Email Delivery',
@@ -625,24 +684,53 @@ export const AdminPortalView: React.FC<{
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] dark:bg-slate-800/70">
-                <span className="truncate font-mono text-slate-500 dark:text-slate-400">
-                  Webhook: {webhookBase}/api/webhooks/payu
-                </span>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] dark:bg-slate-800/70">
+                  <span className="truncate font-mono text-slate-500 dark:text-slate-400">
+                    Webhook / SURL / FURL: {webhookBase}/api/webhooks/payu
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(`${webhookBase}/api/webhooks/payu`);
+                      toast.success('PayU webhook URL copied');
+                    }}
+                    className="text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer flex items-center gap-1"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>Copy</span>
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] dark:bg-slate-800/70">
+                  <span className="truncate font-mono text-slate-500 dark:text-slate-400">
+                    IPN Endpoint: {webhookBase}/api/webhooks/payu/ipn
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(`${webhookBase}/api/webhooks/payu/ipn`);
+                      toast.success('PayU IPN URL copied');
+                    }}
+                    className="text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer flex items-center gap-1"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard.writeText(`${webhookBase}/api/webhooks/payu`);
-                    toast.success('PayU webhook URL copied');
+                    const next = !payuIpnPanelOpen;
+                    setPayuIpnPanelOpen(next);
+                    if (next) void loadPayuWebhookEvents();
                   }}
-                  className="text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer flex items-center gap-1"
+                  className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                 >
-                  <Copy className="h-3 w-3" />
-                  <span>Copy</span>
+                  {payuIpnPanelOpen ? 'Hide IPN Deliveries' : 'View Recent IPN Deliveries'}
                 </button>
-              </div>
-
-              <div className="flex justify-end">
                 <Button
                   type="button"
                   size="sm"
@@ -654,6 +742,56 @@ export const AdminPortalView: React.FC<{
                   <span>Test PayU SDK</span>
                 </Button>
               </div>
+
+              {payuIpnPanelOpen && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2 text-[11px] dark:border-slate-700 dark:bg-slate-800/50">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      Recent PayU IPN / Webhook Events
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingPayuEvents}
+                      onClick={() => void loadPayuWebhookEvents()}
+                      className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${loadingPayuEvents ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                  {payuWebhookEvents.length === 0 ? (
+                    <div className="text-slate-500 dark:text-slate-400 py-1">
+                      {loadingPayuEvents ? 'Loading IPN deliveries...' : 'No PayU webhook/IPN deliveries recorded yet.'}
+                    </div>
+                  ) : (
+                    <div className="max-h-40 overflow-y-auto divide-y divide-slate-200/70 dark:divide-slate-700/70">
+                      {payuWebhookEvents.map((ev) => (
+                        <div key={ev.id} className="flex items-center justify-between gap-2 py-1.5">
+                          <div className="min-w-0">
+                            <div className="font-mono text-slate-700 dark:text-slate-200 truncate">
+                              {ev.eventId}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {ev.eventType} · {new Date(ev.createdAt).toLocaleString()}
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                              ev.status === 'processed'
+                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : ev.status === 'failed'
+                                  ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                  : 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            {ev.status}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </Card>
 
             {/* Zoho Payments SDK Card */}
@@ -766,6 +904,120 @@ export const AdminPortalView: React.FC<{
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${testingTarget === 'zoho_payments' ? 'animate-spin' : ''}`} />
                   <span>Test Zoho Payments SDK</span>
+                </Button>
+              </div>
+            </Card>
+
+            {/* PayGlocal PayCollect Card */}
+            <Card className="p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 font-display text-base font-semibold">
+                    <CreditCard className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                    <span>PayGlocal Payment Gateway</span>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    PayCollect hosted checkout with HMAC-SHA256 digest &amp; webhook verification.
+                  </p>
+                </div>
+                <label className="flex items-center gap-1.5 text-xs font-medium whitespace-nowrap cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className={CHECKBOX_CLASS}
+                    checked={apiForm.payglocalEnabled}
+                    onChange={(e) => setApiForm({ ...apiForm, payglocalEnabled: e.target.checked })}
+                  />
+                  <span>Enabled</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs text-slate-500 dark:text-slate-400">Environment Mode</label>
+                  <Select
+                    value={apiForm.payglocalMode}
+                    onChange={(e) => setApiForm({ ...apiForm, payglocalMode: e.target.value as 'sandbox' | 'live' })}
+                    className="mt-1"
+                  >
+                    <option value="sandbox">Sandbox / UAT</option>
+                    <option value="live">Live Production</option>
+                  </Select>
+                </div>
+                <div>
+                  <label className="text-xs text-slate-500 dark:text-slate-400">Merchant ID (MID)</label>
+                  <Input
+                    value={apiForm.payglocalMerchantId ?? ''}
+                    onChange={(e) => setApiForm({ ...apiForm, payglocalMerchantId: e.target.value })}
+                    placeholder="e.g. testmerchant"
+                    className="mt-1 font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                    <label>API Key / Auth Secret</label>
+                    {integrations.hasPayglocalApiKey && (
+                      <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                        {integrations.payglocalApiKeyMasked}
+                      </span>
+                    )}
+                  </div>
+                  <Input
+                    type={showSecrets ? 'text' : 'password'}
+                    value={apiForm.payglocalApiKey ?? ''}
+                    onChange={(e) => setApiForm({ ...apiForm, payglocalApiKey: e.target.value })}
+                    placeholder={integrations.hasPayglocalApiKey ? 'Keep existing' : 'Enter API Key'}
+                    className="mt-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                    <label>Webhook Secret</label>
+                    {integrations.hasPayglocalWebhookSecret && (
+                      <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                        {integrations.payglocalWebhookSecretMasked}
+                      </span>
+                    )}
+                  </div>
+                  <Input
+                    type={showSecrets ? 'text' : 'password'}
+                    value={apiForm.payglocalWebhookSecret ?? ''}
+                    onChange={(e) => setApiForm({ ...apiForm, payglocalWebhookSecret: e.target.value })}
+                    placeholder={integrations.hasPayglocalWebhookSecret ? 'Keep existing' : 'Optional Signing Secret'}
+                    className="mt-1 font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px] dark:bg-slate-800/70">
+                <span className="truncate font-mono text-slate-500 dark:text-slate-400">
+                  Webhook: {webhookBase}/api/webhooks/payglocal
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(`${webhookBase}/api/webhooks/payglocal`);
+                    toast.success('PayGlocal webhook URL copied');
+                  }}
+                  className="text-indigo-600 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer flex items-center gap-1"
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>Copy</span>
+                </button>
+              </div>
+
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={testingTarget === 'payglocal'}
+                  onClick={() => handleTestSdk('payglocal')}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${testingTarget === 'payglocal' ? 'animate-spin' : ''}`} />
+                  <span>Test PayGlocal SDK</span>
                 </Button>
               </div>
             </Card>

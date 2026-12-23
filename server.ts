@@ -2,11 +2,14 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
-import { pool } from './src/db/index.ts';
+import { db, pool } from './src/db/index.ts';
+import { errorLogs } from './src/db/schema.ts';
 import { startEmailScheduler, stopEmailScheduler } from './src/server/mailer.ts';
 import { startRecurringScheduler, stopRecurringScheduler } from './src/server/recurring-scheduler.ts';
 import { startRenewalScheduler, stopRenewalScheduler } from './src/server/saas-mailer.ts';
 import { runStartupResetAndMasterBootstrap } from './src/server/easypanel-reset.ts';
+import { ensureSaasSchemaAndSeed } from './src/server/saas-migrations.ts';
+import { createSaasRouter, startSaasLifecycleScheduler, stopSaasLifecycleScheduler } from './src/server/saas-routes.ts';
 import { createApiRouter } from './src/server/routes.ts';
 
 dotenv.config();
@@ -55,9 +58,15 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 }
 
 async function bootstrapServer() {
-  const bootstrapReady = runStartupResetAndMasterBootstrap().catch((err) => {
-    console.error('[Startup Bootstrap Warning] Reset/bootstrap skipped or deferred:', err);
-  });
+  const bootstrapReady = runStartupResetAndMasterBootstrap()
+    .catch((err) => {
+      console.error('[Startup Bootstrap Warning] Reset/bootstrap skipped or deferred:', err);
+    })
+    .then(() =>
+      ensureSaasSchemaAndSeed().catch((err) => {
+        console.error('[SaaS Schema & Seed Warning] Deferred:', err);
+      }),
+    );
 
   const app = express();
   const isProd = process.env['NODE_ENV'] === 'production';
@@ -76,8 +85,29 @@ async function bootstrapServer() {
     next();
   });
 
-  app.use(express.json({ limit: '5mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+  app.use(
+    express.json({
+      limit: '5mb',
+      verify: (req, _res, buf) => {
+        const url = req.url || '';
+        if (url.includes('/webhooks/')) {
+          (req as typeof req & { rawBody?: string }).rawBody = buf.toString('utf8');
+        }
+      },
+    }),
+  );
+  app.use(
+    express.urlencoded({
+      extended: true,
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        const url = req.url || '';
+        if (url.includes('/webhooks/')) {
+          (req as typeof req & { rawBody?: string }).rawBody = buf.toString('utf8');
+        }
+      },
+    }),
+  );
 
   // Never cache authentication or initial setup status responses
   app.use('/api/auth', (_req, res, next) => {
@@ -87,9 +117,10 @@ async function bootstrapServer() {
     next();
   });
 
-  // Sliding-window rate limiters for auth & public endpoints
+  // Sliding-window rate limiters for auth, public, & webhook endpoints
   app.use('/api/auth', createRateLimiter(30, 60_000));
   app.use('/api/public', createRateLimiter(90, 60_000));
+  app.use('/api/webhooks', createRateLimiter(120, 60_000));
 
   app.get('/api/health', async (_req, res) => {
     try {
@@ -116,6 +147,7 @@ async function bootstrapServer() {
     next();
   });
 
+  app.use('/api', createSaasRouter());
   app.use('/api', createApiRouter());
 
   // Fallback for unknown API routes so they never fall through to SPA HTML
@@ -218,8 +250,20 @@ if (typeof customElements !== 'undefined' && !customElements.get('vite-error-ove
   }
 
   // Global Express error handler (never expose internal stack traces to clients)
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     console.error('Unhandled API error:', err);
+    const message = err instanceof Error ? err.message.slice(0, 500) : 'Unhandled server error';
+    void db
+      .insert(errorLogs)
+      .values({
+        level: 'error',
+        source: 'api',
+        method: req.method,
+        path: req.originalUrl?.split('?')[0] || req.path || '',
+        statusCode: 500,
+        message,
+      })
+      .catch(() => {});
     if (res.headersSent) return;
     res.status(500).json({ error: 'Internal server error. Please try again.' });
   });
@@ -230,6 +274,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('vite-error-ove
     startEmailScheduler();
     startRenewalScheduler();
     startRecurringScheduler();
+    startSaasLifecycleScheduler();
   });
 
   let shuttingDown = false;
@@ -240,6 +285,7 @@ if (typeof customElements !== 'undefined' && !customElements.get('vite-error-ove
     stopEmailScheduler();
     stopRenewalScheduler();
     stopRecurringScheduler();
+    stopSaasLifecycleScheduler();
     server.close(async () => {
       try {
         await pool.end();

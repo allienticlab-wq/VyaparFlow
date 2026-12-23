@@ -4,8 +4,11 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Download,
   Eye,
   FileCheck,
+  Keyboard,
+  LayoutTemplate,
   Lock,
   PencilLine,
   Plus,
@@ -17,9 +20,21 @@ import {
   UserPlus,
   XCircle,
 } from 'lucide-react';
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
+import {
+  downloadInvoicePdf,
+  type CopyLabelId,
+  type PaperSize,
+} from '../lib/invoice-pdf.ts';
+import { getFeatureState } from '../lib/features.ts';
+import {
+  getFontShortLabel,
+  saveInvoiceStyle,
+  useInvoiceStyle,
+  type InvoiceStyle,
+} from '../lib/invoice-style.ts';
 import {
   calculateInvoiceTotals,
   formatINR,
@@ -34,10 +49,13 @@ import {
   extractIndianPincode,
   getDefaultPincodeForState,
 } from '../shared/ewaybill-distance.ts';
-import type { InvoiceRecord, NavView, Party, WorkspaceData } from '../types/app.ts';
+import type { CatalogItem, InvoiceRecord, NavView, Party, WorkspaceData } from '../types/app.ts';
 import { INVOICE_TEMPLATES, InvoicePreviewSheet } from './InvoicePreviewTemplates.tsx';
 import { NicEwayBillModal } from './NicEwayBillModal.tsx';
+import { SearchableCombobox } from './SearchableCombobox.tsx';
 import { ShareModal } from './ShareModal.tsx';
+import { TemplateGalleryModal } from './TemplateGalleryModal.tsx';
+import { UpgradeModal } from './UpgradeModal.tsx';
 import { UpiQrCustomizerModal } from './UpiQrCustomizerModal.tsx';
 import { Button, Card, CHECKBOX_CLASS, Input, Modal, Select, Textarea } from './ui/primitives.tsx';
 
@@ -46,6 +64,39 @@ function addDaysToIso(isoDate: string, days: number): string {
   if (!Number.isFinite(base)) return isoDate;
   return new Date(base + days * 86_400_000).toISOString().slice(0, 10);
 }
+
+const LINE_ENTER_MS = 280;
+const LINE_EXIT_MS = 240;
+
+let lineItemKeySeq = 0;
+function nextLineKey(): string {
+  lineItemKeySeq += 1;
+  return `inv-line-${lineItemKeySeq}`;
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+type EditableLine = {
+  _key: string;
+  itemId: number | null;
+  name: string;
+  description: string;
+  hsnSac: string;
+  quantity: number;
+  unit: string;
+  unitPrice: number;
+  discountType: 'percent' | 'amount';
+  discountValue: number;
+  gstRate: number;
+  cessRate: number;
+  taxTreatment: 'taxable' | 'nil_rated' | 'exempt' | 'non_gst';
+};
 
 export const InvoiceEditorView: React.FC<{
   workspace: WorkspaceData;
@@ -98,9 +149,10 @@ export const InvoiceEditorView: React.FC<{
     seedSource?.customFields ?? [],
   );
 
-  const [lines, setLines] = useState(
+  const [lines, setLines] = useState<EditableLine[]>(() =>
     seedSource?.items?.length
       ? seedSource.items.map((l) => ({
+          _key: nextLineKey(),
           itemId: l.itemId ?? null,
           name: l.name,
           description: l.description ?? '',
@@ -117,6 +169,7 @@ export const InvoiceEditorView: React.FC<{
         }))
       : [
           {
+            _key: nextLineKey(),
             itemId: workspace.items[0]?.id ?? null,
             name: workspace.items[0]?.name ?? 'Consulting Service',
             description: '',
@@ -147,13 +200,53 @@ export const InvoiceEditorView: React.FC<{
   );
   const [showAdvanced, setShowAdvanced] = useState(hasNonDefaultExtras);
   const [showNotes, setShowNotes] = useState(Boolean(existing?.notes || existing?.terms));
-  const [expandedRows, setExpandedRows] = useState<Record<number, boolean>>({});
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
+  const [enteringKeys, setEnteringKeys] = useState<Record<string, boolean>>({});
+  const [revealingKeys, setRevealingKeys] = useState<Record<string, boolean>>({});
+  const [exitingKeys, setExitingKeys] = useState<Record<string, boolean>>({});
   const [mobilePane, setMobilePane] = useState<'edit' | 'preview'>('edit');
 
+  const animTimersRef = useRef<Map<string, number>>(new Map());
+  const animRafsRef = useRef<Map<string, number>>(new Map());
+  const lastLineTotalsRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const timers = animTimersRef.current;
+    const rafs = animRafsRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+      rafs.forEach((id) => window.cancelAnimationFrame(id));
+      rafs.clear();
+    };
+  }, []);
+
   const [saving, setSaving] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [ewbModalOpen, setEwbModalOpen] = useState(false);
+  const [galleryOpen, setGalleryOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const [accentColor, setAccentColor] = useState(
+    workspace.organization.brandColor || '#1a56db',
+  );
+  const [copyLabel, setCopyLabel] = useState<CopyLabelId>('original');
+  const savedInvoiceStyle = useInvoiceStyle(workspace.organization.id);
+  const [invoiceStyle, setInvoiceStyle] = useState<InvoiceStyle>(savedInvoiceStyle);
+  useEffect(() => {
+    setInvoiceStyle(savedInvoiceStyle);
+  }, [savedInvoiceStyle]);
+
+  const [paperSize, setPaperSize] = useState<PaperSize>(() =>
+    (seedSource?.templateId ?? workspace.organization.invoiceTemplate) === 'thermal-80mm'
+      ? savedInvoiceStyle.thermalWidth === '58mm'
+        ? 'thermal58'
+        : 'thermal80'
+      : (seedSource?.templateId ?? workspace.organization.invoiceTemplate) === 'compact-retail'
+        ? 'a5'
+        : 'a4',
+  );
   const [newCustomerOpen, setNewCustomerOpen] = useState(false);
   const [creatingCustomer, setCreatingCustomer] = useState(false);
   const [quickCustomer, setQuickCustomer] = useState({
@@ -164,6 +257,41 @@ export const InvoiceEditorView: React.FC<{
     gstin: '',
     stateCode: workspace.organization.stateCode || '29',
   });
+  const [quickItemLineKey, setQuickItemLineKey] = useState<string | null>(null);
+  const [creatingItem, setCreatingItem] = useState(false);
+  const [quickItem, setQuickItem] = useState({
+    type: 'goods' as 'goods' | 'service',
+    name: '',
+    hsnSac: '9983',
+    unit: 'PCS',
+    salePrice: 0,
+    gstRate: 18,
+  });
+
+  const customerOptions = useMemo(
+    () =>
+      customers.map((c) => ({
+        id: c.id,
+        label: c.companyName || c.name,
+        sublabel: [c.gstin || 'Consumer (B2C)', c.phone || '', c.email || ''].filter(Boolean).join(' · '),
+        keywords: `${c.name} ${c.companyName} ${c.gstin} ${c.phone} ${c.email} ${c.stateCode}`,
+      })),
+    [customers],
+  );
+
+  const catalogOptions = useMemo(
+    () =>
+      workspace.items.map((it) => ({
+        id: it.id,
+        label: it.name,
+        sublabel: [`HSN ${it.hsnSac}`, `${it.gstRate}% GST`, it.sku ? `SKU ${it.sku}` : '', it.barcode || '']
+          .filter(Boolean)
+          .join(' · '),
+        keywords: `${it.name} ${it.hsnSac} ${it.sku} ${it.barcode}`,
+        rightText: formatINR(it.salePrice, currency),
+      })),
+    [workspace.items, currency],
+  );
 
   const selectedParty = customers.find((c) => c.id === partyId);
   const activeBranch = workspace.branches.find((b) => b.id === branchId);
@@ -247,54 +375,215 @@ export const InvoiceEditorView: React.FC<{
     }
   };
 
-  const handleCatalogPick = (idx: number, catalogId: number) => {
+  const handleCreateQuickItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickItem.name.trim()) {
+      toast.error('Enter an item or service name');
+      return;
+    }
+    setCreatingItem(true);
+    try {
+      const resp = await authFetch('/api/items', {
+        method: 'POST',
+        orgId: workspace.organization.id,
+        body: JSON.stringify({
+          type: quickItem.type,
+          name: quickItem.name.trim(),
+          hsnSac: quickItem.hsnSac.trim() || (quickItem.type === 'service' ? '9983' : '8483'),
+          unit: quickItem.unit.trim() || 'PCS',
+          salePrice: Number(quickItem.salePrice) || 0,
+          gstRate: Number(quickItem.gstRate),
+          trackInventory: quickItem.type === 'goods',
+          stockQty: 0,
+        }),
+      });
+      const created = (await resp.json()) as CatalogItem & { error?: string };
+      if (!resp.ok) throw new Error(created.error || 'Could not add item');
+      toast.success(`Added "${created.name}" to catalog`);
+      if (quickItemLineKey !== null) {
+        setLines((prev) =>
+          prev.map((row) =>
+            row._key === quickItemLineKey
+              ? {
+                  ...row,
+                  itemId: created.id,
+                  name: created.name,
+                  hsnSac: created.hsnSac,
+                  unit: created.unit,
+                  unitPrice: created.salePrice,
+                  gstRate: created.gstRate,
+                  cessRate: created.cessRate || 0,
+                  taxTreatment: created.taxTreatment || 'taxable',
+                }
+              : row,
+          ),
+        );
+      }
+      setQuickItemLineKey(null);
+      setQuickItem({ type: 'goods', name: '', hsnSac: '9983', unit: 'PCS', salePrice: 0, gstRate: 18 });
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to add item');
+    } finally {
+      setCreatingItem(false);
+    }
+  };
+
+  const updateLine = (lineKey: string, patch: Partial<Omit<EditableLine, '_key'>>) => {
+    setLines((prev) => prev.map((row) => (row._key === lineKey ? { ...row, ...patch } : row)));
+  };
+
+  const handleCatalogPick = (lineKey: string, catalogId: number) => {
     if (!catalogId) return;
     const it = workspace.items.find((i) => i.id === catalogId);
     if (!it) return;
-    setLines((prev) =>
-      prev.map((row, i) =>
-        i === idx
-          ? {
-              ...row,
-              itemId: it.id,
-              name: it.name,
-              hsnSac: it.hsnSac,
-              unit: it.unit,
-              unitPrice: it.salePrice,
-              gstRate: it.gstRate,
-              cessRate: it.cessRate,
-              taxTreatment: it.taxTreatment,
-            }
-          : row,
-      ),
-    );
+    updateLine(lineKey, {
+      itemId: it.id,
+      name: it.name,
+      hsnSac: it.hsnSac,
+      unit: it.unit,
+      unitPrice: it.salePrice,
+      gstRate: it.gstRate,
+      cessRate: it.cessRate,
+      taxTreatment: it.taxTreatment,
+    });
+  };
+
+  const triggerLineEnter = (lineKey: string) => {
+    if (prefersReducedMotion()) return;
+    setEnteringKeys((prev) => ({ ...prev, [lineKey]: true }));
+    setRevealingKeys((prev) => ({ ...prev, [lineKey]: true }));
+
+    const raf1 = window.requestAnimationFrame(() => {
+      const raf2 = window.requestAnimationFrame(() => {
+        animRafsRef.current.delete(`${lineKey}:2`);
+        setEnteringKeys((prev) => {
+          if (!prev[lineKey]) return prev;
+          const next = { ...prev };
+          delete next[lineKey];
+          return next;
+        });
+      });
+      animRafsRef.current.delete(`${lineKey}:1`);
+      animRafsRef.current.set(`${lineKey}:2`, raf2);
+    });
+    animRafsRef.current.set(`${lineKey}:1`, raf1);
+
+    const existingTimer = animTimersRef.current.get(`${lineKey}:enter`);
+    if (existingTimer) window.clearTimeout(existingTimer);
+    const timerId = window.setTimeout(() => {
+      animTimersRef.current.delete(`${lineKey}:enter`);
+      setRevealingKeys((prev) => {
+        if (!prev[lineKey]) return prev;
+        const next = { ...prev };
+        delete next[lineKey];
+        return next;
+      });
+    }, LINE_ENTER_MS + 40);
+    animTimersRef.current.set(`${lineKey}:enter`, timerId);
   };
 
   const addLineRow = () => {
-    setLines((prev) => [
-      ...prev,
-      {
-        itemId: null,
-        name: '',
-        description: '',
-        hsnSac: '9983',
-        quantity: 1,
-        unit: 'PCS',
-        unitPrice: 0,
-        discountType: 'percent' as const,
-        discountValue: 0,
-        gstRate: 18,
-        cessRate: 0,
-        taxTreatment: 'taxable' as const,
-      },
-    ]);
+    const newKey = nextLineKey();
+    const newLine: EditableLine = {
+      _key: newKey,
+      itemId: null,
+      name: '',
+      description: '',
+      hsnSac: '9983',
+      quantity: 1,
+      unit: 'PCS',
+      unitPrice: 0,
+      discountType: 'percent',
+      discountValue: 0,
+      gstRate: 18,
+      cessRate: 0,
+      taxTreatment: 'taxable',
+    };
+    setLines((prev) => [...prev, newLine]);
+    triggerLineEnter(newKey);
   };
 
-  const duplicateLineRow = (idx: number) => {
-    const source = lines[idx];
-    if (!source) return;
-    setLines((prev) => [...prev.slice(0, idx + 1), { ...source }, ...prev.slice(idx + 1)]);
+  const duplicateLineRow = (sourceKey: string) => {
+    if (exitingKeys[sourceKey]) return;
+    const sourceIdx = lines.findIndex((l) => l._key === sourceKey);
+    if (sourceIdx < 0) return;
+    const source = lines[sourceIdx];
+    const newKey = nextLineKey();
+    const clone: EditableLine = { ...source, _key: newKey };
+    setLines((prev) => {
+      const idx = prev.findIndex((l) => l._key === sourceKey);
+      if (idx < 0) return prev;
+      return [...prev.slice(0, idx + 1), clone, ...prev.slice(idx + 1)];
+    });
+    if (expandedRows[sourceKey]) {
+      setExpandedRows((prev) => ({ ...prev, [newKey]: true }));
+    }
+    triggerLineEnter(newKey);
   };
+
+  const removeLineRow = (lineKey: string) => {
+    if (exitingKeys[lineKey]) return;
+    const remainingCount = lines.filter((l) => !exitingKeys[l._key]).length;
+    if (remainingCount <= 1) return;
+
+    const finalizeRemoval = () => {
+      animTimersRef.current.delete(`${lineKey}:exit`);
+      animTimersRef.current.delete(`${lineKey}:enter`);
+      const r1 = animRafsRef.current.get(`${lineKey}:1`);
+      const r2 = animRafsRef.current.get(`${lineKey}:2`);
+      if (r1) window.cancelAnimationFrame(r1);
+      if (r2) window.cancelAnimationFrame(r2);
+      animRafsRef.current.delete(`${lineKey}:1`);
+      animRafsRef.current.delete(`${lineKey}:2`);
+
+      lastLineTotalsRef.current.delete(lineKey);
+      setLines((prev) => prev.filter((l) => l._key !== lineKey));
+      setExitingKeys((prev) => {
+        if (!prev[lineKey]) return prev;
+        const next = { ...prev };
+        delete next[lineKey];
+        return next;
+      });
+      setEnteringKeys((prev) => {
+        if (!prev[lineKey]) return prev;
+        const next = { ...prev };
+        delete next[lineKey];
+        return next;
+      });
+      setRevealingKeys((prev) => {
+        if (!prev[lineKey]) return prev;
+        const next = { ...prev };
+        delete next[lineKey];
+        return next;
+      });
+      setExpandedRows((prev) => {
+        if (!(lineKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[lineKey];
+        return next;
+      });
+      setQuickItemLineKey((prev) => (prev === lineKey ? null : prev));
+    };
+
+    if (prefersReducedMotion()) {
+      finalizeRemoval();
+      return;
+    }
+
+    setExitingKeys((prev) => ({ ...prev, [lineKey]: true }));
+    const timerId = window.setTimeout(finalizeRemoval, LINE_EXIT_MS + 15);
+    animTimersRef.current.set(`${lineKey}:exit`, timerId);
+  };
+
+  const activeLines = useMemo(
+    () => lines.filter((l) => !exitingKeys[l._key]),
+    [lines, exitingKeys],
+  );
+  const apiItems = useMemo(
+    () => activeLines.map(({ _key: _omit, ...rest }) => rest),
+    [activeLines],
+  );
 
   const calc = calculateInvoiceTotals({
     supplierStateCode: activeBranch?.stateCode || workspace.organization.stateCode,
@@ -309,7 +598,14 @@ export const InvoiceEditorView: React.FC<{
     adjustment,
     tdsRate,
     tcsRate,
-    items: lines,
+    items: apiItems,
+  });
+
+  const lineTotalByKey = new Map<string, number>();
+  activeLines.forEach((line, i) => {
+    const total = calc.items[i]?.lineTotal ?? 0;
+    lineTotalByKey.set(line._key, total);
+    lastLineTotalsRef.current.set(line._key, total);
   });
 
   const handleSubmit = async (finalize: boolean) => {
@@ -317,7 +613,7 @@ export const InvoiceEditorView: React.FC<{
       toast.error('Please select or add a customer');
       return;
     }
-    if (lines.length === 0 || lines.every((l) => !l.name.trim())) {
+    if (activeLines.length === 0 || activeLines.every((l) => !l.name.trim())) {
       toast.error('Enter at least one item name');
       return;
     }
@@ -345,7 +641,7 @@ export const InvoiceEditorView: React.FC<{
         notes,
         terms,
         customFields,
-        items: lines,
+        items: apiItems,
       };
       const url = existing ? `/api/invoices/${existing.id}` : '/api/invoices';
       const method = existing ? 'PUT' : 'POST';
@@ -416,12 +712,110 @@ export const InvoiceEditorView: React.FC<{
     onRefresh();
   };
 
+  const buildPreviewDoc = () => ({
+    invoiceNumber: existing?.invoiceNumber || 'DRAFT',
+    issueDate,
+    dueDate,
+    currency,
+    placeOfSupplyCode,
+    supplyType,
+    pricingMode,
+    isRcm,
+    isComposition: workspace.organization.isComposition,
+    billDiscountType,
+    billDiscountValue,
+    shippingCharges,
+    shippingGstRate: 18,
+    adjustment,
+    tdsRate,
+    tcsRate,
+    notes,
+    terms,
+    templateId,
+    balanceDue: existing?.balanceDue,
+    customFields,
+    eInvoice: existing?.eInvoice,
+    eWayBill: existing?.eWayBill,
+    items: apiItems,
+  });
+
+  const handleDownloadPdf = async () => {
+    setDownloadingPdf(true);
+    try {
+      const filename = await downloadInvoicePdf(
+        workspace.organization,
+        selectedParty,
+        buildPreviewDoc(),
+        {
+          paperSize,
+          accentColor,
+          copyLabel,
+          invoiceStyle,
+        },
+      );
+      toast.success(`Downloaded ${filename}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not generate PDF');
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
+  // Keyboard shortcuts for fast billing
+  const shortcutHandlersRef = useRef({
+    saveDraft: () => handleSubmit(false),
+    issue: () => handleSubmit(true),
+    addLine: addLineRow,
+    downloadPdf: handleDownloadPdf,
+    isLocked,
+    saving,
+  });
+  shortcutHandlersRef.current = {
+    saveDraft: () => handleSubmit(false),
+    issue: () => handleSubmit(true),
+    addLine: addLineRow,
+    downloadPdf: handleDownloadPdf,
+    isLocked,
+    saving,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      const h = shortcutHandlersRef.current;
+      if (mod && e.key.toLowerCase() === 's') {
+        if (!h.isLocked && !h.saving) {
+          e.preventDefault();
+          void h.saveDraft();
+        }
+      } else if (mod && e.key === 'Enter') {
+        if (!h.isLocked && !h.saving) {
+          e.preventDefault();
+          void h.issue();
+        }
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        void h.downloadPdf();
+      } else if (e.altKey && e.key.toLowerCase() === 'a') {
+        if (!h.isLocked) {
+          e.preventDefault();
+          h.addLine();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const taxSummaryLabel =
     calc.taxMode === 'igst'
       ? 'IGST (Inter-state)'
       : calc.taxMode === 'cgst_sgst'
         ? 'CGST + SGST (Intra-state)'
         : calc.taxMode.replace('_', ' ').toUpperCase();
+
+  const activeTemplateName =
+    INVOICE_TEMPLATES.find((t) => t.id === templateId)?.name || 'Modern Blue Showcase';
 
   return (
     <div className="space-y-4">
@@ -485,15 +879,26 @@ export const InvoiceEditorView: React.FC<{
               </button>
             </div>
 
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleDownloadPdf}
+              disabled={downloadingPdf}
+              title="Download vector PDF (Ctrl/Cmd + Shift + P)"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{downloadingPdf ? 'PDF...' : 'Download PDF'}</span>
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => window.print()} title="Browser Print">
+              <Printer className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Print</span>
+            </Button>
+
             {existing && (
               <>
                 <Button size="sm" variant="outline" onClick={() => setShareOpen(true)}>
                   <Share2 className="h-3.5 w-3.5" />
                   <span>Share</span>
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => window.print()}>
-                  <Printer className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Print / PDF</span>
                 </Button>
                 {existing.isFinalized &&
                   workspace.organization.eInvoiceEnabled &&
@@ -648,20 +1053,17 @@ export const InvoiceEditorView: React.FC<{
               </div>
 
               <div>
-                <Select
-                  aria-label="Select customer"
-                  value={partyId}
-                  onChange={(e) => handleCustomerChange(Number(e.target.value))}
-                  className="h-10 text-sm font-medium"
-                >
-                  {customers.length === 0 && <option value={0}>No customers yet — click New Customer</option>}
-                  {customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.companyName || c.name}
-                      {c.gstin ? ` · ${c.gstin}` : ' · Consumer (B2C)'}
-                    </option>
-                  ))}
-                </Select>
+                <SearchableCombobox
+                  options={customerOptions}
+                  value={partyId || null}
+                  placeholder="Search customer by name, GSTIN, or phone..."
+                  searchPlaceholder="Type name, company, GSTIN, or phone..."
+                  emptyText="No matching customers."
+                  disabled={isLocked}
+                  onSelect={(id) => handleCustomerChange(id)}
+                  onQuickAdd={!isLocked ? () => setNewCustomerOpen(true) : undefined}
+                  quickAddLabel="Quick Add New Customer"
+                />
                 {selectedParty && (
                   <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
                     Place of supply:{' '}
@@ -751,211 +1153,251 @@ export const InvoiceEditorView: React.FC<{
                 </button>
               </div>
 
-              <div className="space-y-3">
-                {lines.map((line, idx) => {
-                  const isExpanded = Boolean(expandedRows[idx]);
+              <div className="-mb-3">
+                {lines.map((line) => {
+                  const isExpanded = Boolean(expandedRows[line._key]);
+                  const isEntering = Boolean(enteringKeys[line._key]);
+                  const isRevealing = Boolean(revealingKeys[line._key]);
+                  const isExiting = Boolean(exitingKeys[line._key]);
+                  const isCollapsed = isEntering || isExiting;
+                  const isAnimating = isEntering || isRevealing || isExiting;
                   const hasExtras = line.discountValue > 0 || line.cessRate > 0;
+                  const displayTotal =
+                    lineTotalByKey.get(line._key) ??
+                    lastLineTotalsRef.current.get(line._key) ??
+                    0;
+                  const disableDelete = activeLines.length <= 1 || isExiting;
+
                   return (
                     <div
-                      key={idx}
-                      className="rounded-xl border border-slate-200 bg-slate-50/40 p-3.5 space-y-3 dark:border-slate-800 dark:bg-slate-900/40"
+                      key={line._key}
+                      data-state={isExiting ? 'exiting' : isEntering ? 'entering' : 'open'}
+                      aria-hidden={isExiting || undefined}
+                      className={`grid transition-[grid-template-rows,opacity,translate,scale] ${
+                        isExiting
+                          ? 'duration-[240ms] ease-[cubic-bezier(0.4,0,1,1)]'
+                          : 'duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)]'
+                      } motion-reduce:transition-none origin-top ${
+                        isAnimating ? 'will-change-[grid-template-rows,opacity,translate,scale]' : ''
+                      } ${
+                        isCollapsed
+                          ? 'grid-rows-[0fr] opacity-0 -translate-y-2 scale-[0.985]'
+                          : 'grid-rows-[1fr] opacity-100 translate-y-0 scale-100'
+                      } ${isExiting ? 'pointer-events-none' : ''}`}
                     >
-                      {/* Row Top: Name + Catalog Picker + Actions */}
-                      <div className="flex items-start gap-2">
-                        <div className="flex-1 grid grid-cols-1 sm:grid-cols-12 gap-2">
-                          <div className="sm:col-span-7">
-                            <Input
-                              placeholder="Item or service description"
-                              value={line.name}
-                              onChange={(e) =>
-                                setLines(
-                                  lines.map((l, i) => (i === idx ? { ...l, name: e.target.value } : l)),
-                                )
-                              }
-                              className="h-9 bg-white text-sm font-medium dark:bg-slate-950"
-                            />
-                          </div>
-                          {workspace.items.length > 0 && (
-                            <div className="sm:col-span-5">
-                              <Select
-                                aria-label="Pick from catalog"
-                                value={line.itemId ?? ''}
-                                onChange={(e) => handleCatalogPick(idx, Number(e.target.value))}
-                                className="h-9 bg-white text-xs text-slate-600 dark:bg-slate-950 dark:text-slate-300"
-                              >
-                                <option value="">From catalog...</option>
-                                {workspace.items.map((it) => (
-                                  <option key={it.id} value={it.id}>
-                                    {it.name} ({formatINR(it.salePrice)})
-                                  </option>
-                                ))}
-                              </Select>
+                      <div className={`min-h-0 ${isAnimating ? 'overflow-hidden' : 'overflow-visible'}`}>
+                        <div className="pb-3">
+                          <div
+                            className={`rounded-xl border p-3.5 space-y-3 transition-[border-color,background-color,box-shadow] duration-300 motion-reduce:transition-none ${
+                              isRevealing && !isExiting
+                                ? 'border-indigo-300 bg-indigo-50/35 ring-1 ring-indigo-500/15 dark:border-indigo-500/50 dark:bg-indigo-950/25'
+                                : 'border-slate-200 bg-slate-50/40 dark:border-slate-800 dark:bg-slate-900/40'
+                            }`}
+                          >
+                            {/* Row Top: Name + Catalog Picker + Actions */}
+                            <div className="flex items-start gap-2">
+                              <div className="flex-1 grid grid-cols-1 sm:grid-cols-12 gap-2">
+                                <div className="sm:col-span-7">
+                                  <Input
+                                    placeholder="Item or service description"
+                                    value={line.name}
+                                    disabled={isExiting}
+                                    onChange={(e) => updateLine(line._key, { name: e.target.value })}
+                                    className="h-9 bg-white text-sm font-medium dark:bg-slate-950"
+                                  />
+                                </div>
+                                <div className="sm:col-span-5">
+                                  <SearchableCombobox
+                                    compact
+                                    options={catalogOptions}
+                                    value={line.itemId ?? null}
+                                    placeholder="Search catalog / HSN..."
+                                    searchPlaceholder="Search item, HSN, SKU..."
+                                    emptyText="No catalog items yet."
+                                    disabled={isLocked || isExiting}
+                                    onSelect={(id) => handleCatalogPick(line._key, id)}
+                                    onQuickAdd={
+                                      !isLocked && !isExiting
+                                        ? () => setQuickItemLineKey(line._key)
+                                        : undefined
+                                    }
+                                    quickAddLabel="Add New Item to Catalog"
+                                  />
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-0.5 pt-1">
+                                <button
+                                  type="button"
+                                  disabled={isExiting}
+                                  onClick={() => duplicateLineRow(line._key)}
+                                  className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-30 cursor-pointer dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                  title="Duplicate item"
+                                  aria-label="Duplicate item"
+                                >
+                                  <Copy className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={disableDelete}
+                                  onClick={() => removeLineRow(line._key)}
+                                  className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-30 disabled:pointer-events-none cursor-pointer dark:hover:bg-red-950/40"
+                                  title="Remove item"
+                                  aria-label="Remove item"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
                             </div>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-0.5 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => duplicateLineRow(idx)}
-                            className="rounded-md p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 cursor-pointer dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                            title="Duplicate item"
-                            aria-label="Duplicate item"
-                          >
-                            <Copy className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={lines.length <= 1}
-                            onClick={() =>
-                              lines.length > 1 && setLines(lines.filter((_, i) => i !== idx))
-                            }
-                            className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-30 cursor-pointer dark:hover:bg-red-950/40"
-                            title="Remove item"
-                            aria-label="Remove item"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+
+                            {/* Row Main: Qty · Rate · GST · Line Total */}
+                            <div className="grid grid-cols-12 gap-2.5 items-end">
+                              <div className="col-span-3 sm:col-span-2">
+                                <label className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  Qty
+                                </label>
+                                <Input
+                                  type="number"
+                                  min={0.01}
+                                  step="any"
+                                  disabled={isExiting}
+                                  value={line.quantity}
+                                  onChange={(e) =>
+                                    updateLine(line._key, { quantity: Number(e.target.value) })
+                                  }
+                                  className="mt-0.5 h-9 bg-white font-mono text-xs dark:bg-slate-950"
+                                />
+                              </div>
+                              <div className="col-span-4 sm:col-span-4">
+                                <label className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  Rate ({currency})
+                                </label>
+                                <Input
+                                  type="number"
+                                  min={0}
+                                  step="any"
+                                  disabled={isExiting}
+                                  value={line.unitPrice}
+                                  onChange={(e) =>
+                                    updateLine(line._key, { unitPrice: Number(e.target.value) })
+                                  }
+                                  className="mt-0.5 h-9 bg-white font-mono text-xs dark:bg-slate-950"
+                                />
+                              </div>
+                              <div className="col-span-5 sm:col-span-3">
+                                <label className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  GST
+                                </label>
+                                <Select
+                                  disabled={isExiting}
+                                  value={line.gstRate}
+                                  onChange={(e) =>
+                                    updateLine(line._key, { gstRate: Number(e.target.value) })
+                                  }
+                                  className="mt-0.5 h-9 bg-white font-mono text-xs dark:bg-slate-950"
+                                >
+                                  {GST_SLABS.map((s) => (
+                                    <option key={s} value={s}>
+                                      {s}%
+                                    </option>
+                                  ))}
+                                </Select>
+                              </div>
+                              <div className="col-span-12 sm:col-span-3 text-right pb-1.5">
+                                <div className="text-[10px] text-slate-400">Amount</div>
+                                <div className="font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                                  {formatINR(displayTotal, currency)}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Subtle expandable HSN / Discount / Cess */}
+                            <div>
+                              <div className="flex items-center justify-between pt-0.5">
+                                <button
+                                  type="button"
+                                  disabled={isExiting}
+                                  aria-expanded={isExpanded}
+                                  onClick={() =>
+                                    setExpandedRows((prev) => ({
+                                      ...prev,
+                                      [line._key]: !prev[line._key],
+                                    }))
+                                  }
+                                  className="inline-flex items-center gap-1 text-[11px] text-slate-500 transition-colors hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 cursor-pointer"
+                                >
+                                  <ChevronDown
+                                    className={`h-3 w-3 transition-transform duration-200 motion-reduce:transition-none ${
+                                      isExpanded ? 'rotate-180' : 'rotate-0'
+                                    }`}
+                                  />
+                                  <span>
+                                    {isExpanded
+                                      ? 'Hide HSN / Discount'
+                                      : `HSN ${line.hsnSac || '—'}${hasExtras ? ` · Disc ${line.discountValue}%${line.cessRate ? ` · Cess ${line.cessRate}%` : ''}` : ' · Add Discount / HSN'}`}
+                                  </span>
+                                </button>
+                              </div>
+
+                              <div
+                                aria-hidden={!isExpanded}
+                                className={`grid transition-[grid-template-rows,opacity,translate] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${
+                                  isExpanded
+                                    ? 'grid-rows-[1fr] opacity-100 translate-y-0'
+                                    : 'grid-rows-[0fr] opacity-0 -translate-y-1 pointer-events-none'
+                                }`}
+                              >
+                                <div className="min-h-0 overflow-hidden">
+                                  <div className="mt-2.5 grid grid-cols-3 gap-2.5 pt-2.5 border-t border-slate-200/70 dark:border-slate-800">
+                                    <div>
+                                      <label className="text-[10px] text-slate-500">HSN / SAC</label>
+                                      <Input
+                                        disabled={!isExpanded || isExiting}
+                                        value={line.hsnSac}
+                                        onChange={(e) =>
+                                          updateLine(line._key, { hsnSac: e.target.value })
+                                        }
+                                        className="mt-0.5 h-8 bg-white font-mono text-xs dark:bg-slate-950"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="text-[10px] text-slate-500">
+                                        Discount (%)
+                                      </label>
+                                      <Input
+                                        type="number"
+                                        min={0}
+                                        disabled={!isExpanded || isExiting}
+                                        value={line.discountValue}
+                                        onChange={(e) =>
+                                          updateLine(line._key, {
+                                            discountValue: Number(e.target.value),
+                                          })
+                                        }
+                                        className="mt-0.5 h-8 bg-white font-mono text-xs dark:bg-slate-950"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="text-[10px] text-slate-500">Cess (%)</label>
+                                      <Input
+                                        type="number"
+                                        min={0}
+                                        disabled={!isExpanded || isExiting}
+                                        value={line.cessRate}
+                                        onChange={(e) =>
+                                          updateLine(line._key, {
+                                            cessRate: Number(e.target.value),
+                                          })
+                                        }
+                                        className="mt-0.5 h-8 bg-white font-mono text-xs dark:bg-slate-950"
+                                      />
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
                         </div>
                       </div>
-
-                      {/* Row Main: Qty · Rate · GST · Line Total */}
-                      <div className="grid grid-cols-12 gap-2.5 items-end">
-                        <div className="col-span-3 sm:col-span-2">
-                          <label className="text-[11px] text-slate-500 dark:text-slate-400">Qty</label>
-                          <Input
-                            type="number"
-                            min={0.01}
-                            step="any"
-                            value={line.quantity}
-                            onChange={(e) =>
-                              setLines(
-                                lines.map((l, i) =>
-                                  i === idx ? { ...l, quantity: Number(e.target.value) } : l,
-                                ),
-                              )
-                            }
-                            className="mt-0.5 h-9 bg-white font-mono text-xs dark:bg-slate-950"
-                          />
-                        </div>
-                        <div className="col-span-4 sm:col-span-4">
-                          <label className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Rate ({currency})
-                          </label>
-                          <Input
-                            type="number"
-                            min={0}
-                            step="any"
-                            value={line.unitPrice}
-                            onChange={(e) =>
-                              setLines(
-                                lines.map((l, i) =>
-                                  i === idx ? { ...l, unitPrice: Number(e.target.value) } : l,
-                                ),
-                              )
-                            }
-                            className="mt-0.5 h-9 bg-white font-mono text-xs dark:bg-slate-950"
-                          />
-                        </div>
-                        <div className="col-span-5 sm:col-span-3">
-                          <label className="text-[11px] text-slate-500 dark:text-slate-400">GST</label>
-                          <Select
-                            value={line.gstRate}
-                            onChange={(e) =>
-                              setLines(
-                                lines.map((l, i) =>
-                                  i === idx ? { ...l, gstRate: Number(e.target.value) } : l,
-                                ),
-                              )
-                            }
-                            className="mt-0.5 h-9 bg-white font-mono text-xs dark:bg-slate-950"
-                          >
-                            {GST_SLABS.map((s) => (
-                              <option key={s} value={s}>
-                                {s}%
-                              </option>
-                            ))}
-                          </Select>
-                        </div>
-                        <div className="col-span-12 sm:col-span-3 text-right pb-1.5">
-                          <div className="text-[10px] text-slate-400">Amount</div>
-                          <div className="font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
-                            {formatINR(calc.items[idx]?.lineTotal ?? 0, currency)}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Subtle expandable HSN / Discount / Cess */}
-                      <div className="flex items-center justify-between pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedRows((prev) => ({ ...prev, [idx]: !prev[idx] }))
-                          }
-                          className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 cursor-pointer"
-                        >
-                          {isExpanded ? (
-                            <ChevronUp className="h-3 w-3" />
-                          ) : (
-                            <ChevronDown className="h-3 w-3" />
-                          )}
-                          <span>
-                            {isExpanded
-                              ? 'Hide HSN / Discount'
-                              : `HSN ${line.hsnSac || '—'}${hasExtras ? ` · Disc ${line.discountValue}%${line.cessRate ? ` · Cess ${line.cessRate}%` : ''}` : ' · Add Discount / HSN'}`}
-                          </span>
-                        </button>
-                      </div>
-
-                      {isExpanded && (
-                        <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-800">
-                          <div>
-                            <label className="text-[10px] text-slate-500">HSN / SAC</label>
-                            <Input
-                              value={line.hsnSac}
-                              onChange={(e) =>
-                                setLines(
-                                  lines.map((l, i) =>
-                                    i === idx ? { ...l, hsnSac: e.target.value } : l,
-                                  ),
-                                )
-                              }
-                              className="mt-0.5 h-8 bg-white font-mono text-xs dark:bg-slate-950"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] text-slate-500">Discount (%)</label>
-                            <Input
-                              type="number"
-                              min={0}
-                              value={line.discountValue}
-                              onChange={(e) =>
-                                setLines(
-                                  lines.map((l, i) =>
-                                    i === idx ? { ...l, discountValue: Number(e.target.value) } : l,
-                                  ),
-                                )
-                              }
-                              className="mt-0.5 h-8 bg-white font-mono text-xs dark:bg-slate-950"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] text-slate-500">Cess (%)</label>
-                            <Input
-                              type="number"
-                              min={0}
-                              value={line.cessRate}
-                              onChange={(e) =>
-                                setLines(
-                                  lines.map((l, i) =>
-                                    i === idx ? { ...l, cessRate: Number(e.target.value) } : l,
-                                  ),
-                                )
-                              }
-                              className="mt-0.5 h-8 bg-white font-mono text-xs dark:bg-slate-950"
-                            />
-                          </div>
-                        </div>
-                      )}
                     </div>
                   );
                 })}
@@ -968,7 +1410,23 @@ export const InvoiceEditorView: React.FC<{
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>Add Another Item</span>
+                <span className="ml-1 hidden sm:inline text-[10px] font-mono text-slate-400">(Alt+A)</span>
               </button>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[10px] text-slate-400">
+                <span className="inline-flex items-center gap-1">
+                  <Keyboard className="h-3 w-3" />
+                  <span className="font-mono">Ctrl+S</span> Draft
+                </span>
+                <span>
+                  <span className="font-mono">Ctrl+Enter</span> Issue
+                </span>
+                <span>
+                  <span className="font-mono">Alt+A</span> Add item
+                </span>
+                <span>
+                  <span className="font-mono">Ctrl+Shift+P</span> PDF
+                </span>
+              </div>
             </Card>
 
             {/* Step 3: Live Summary + Collapsible Extras */}
@@ -1323,50 +1781,40 @@ export const InvoiceEditorView: React.FC<{
                 <QrCode className="h-3.5 w-3.5" />
                 <span>UPI QR</span>
               </Button>
-              <Select
-                aria-label="Invoice template"
-                value={templateId}
-                onChange={(e) => setTemplateId(e.target.value)}
-                className="w-48 h-8 text-xs"
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setGalleryOpen(true)}
+                className="h-8 text-xs"
               >
-                {INVOICE_TEMPLATES.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </Select>
+                <span
+                  className="h-2.5 w-2.5 rounded-full shrink-0 border border-black/10"
+                  style={{ backgroundColor: accentColor }}
+                />
+                <LayoutTemplate className="h-3.5 w-3.5" />
+                <span className="max-w-[140px] truncate">{activeTemplateName}</span>
+                <span className="text-[10px] font-mono text-slate-400">
+                  {getFontShortLabel(invoiceStyle)}
+                </span>
+                <span className="text-[10px] font-mono uppercase text-slate-400">
+                  {paperSize === 'thermal80'
+                    ? '80mm'
+                    : paperSize === 'thermal58'
+                      ? '58mm'
+                      : paperSize}
+                </span>
+              </Button>
             </div>
           </div>
 
           <InvoicePreviewSheet
             org={workspace.organization}
             party={selectedParty}
-            doc={{
-              invoiceNumber: existing?.invoiceNumber || 'PREVIEW',
-              issueDate,
-              dueDate,
-              currency,
-              placeOfSupplyCode,
-              supplyType,
-              pricingMode,
-              isRcm,
-              isComposition: workspace.organization.isComposition,
-              billDiscountType,
-              billDiscountValue,
-              shippingCharges,
-              shippingGstRate: 18,
-              adjustment,
-              tdsRate,
-              tcsRate,
-              notes,
-              terms,
-              templateId,
-              balanceDue: existing?.balanceDue,
-              customFields,
-              eInvoice: existing?.eInvoice,
-              eWayBill: existing?.eWayBill,
-              items: lines,
-            }}
+            accentColor={accentColor}
+            copyLabel={copyLabel}
+            paperSize={paperSize}
+            invoiceStyle={invoiceStyle}
+            doc={buildPreviewDoc()}
           />
         </div>
       </div>
@@ -1521,6 +1969,150 @@ export const InvoiceEditorView: React.FC<{
         currency={currency}
         onSaved={onRefresh}
       />
+
+      {/* Visual Template Gallery & Print Options */}
+      <TemplateGalleryModal
+        open={galleryOpen}
+        onOpenChange={setGalleryOpen}
+        orgId={workspace.organization.id}
+        org={workspace.organization}
+        selectedTemplateId={templateId}
+        accentColor={accentColor}
+        copyLabel={copyLabel}
+        paperSize={paperSize}
+        invoiceStyle={invoiceStyle}
+        onSelectTemplate={(id) => setTemplateId(id)}
+        onChangeAccentColor={setAccentColor}
+        onChangeCopyLabel={setCopyLabel}
+        onChangePaperSize={setPaperSize}
+        onChangeInvoiceStyle={(next) => {
+          setInvoiceStyle(next);
+          saveInvoiceStyle(workspace.organization.id, next);
+        }}
+        onSavedOrgDefault={onRefresh}
+        onRequestUpgrade={() => {
+          setGalleryOpen(false);
+          setUpgradeOpen(true);
+        }}
+        disabledFeatures={(() => {
+          const fonts = getFeatureState(workspace, 'custom_brand_fonts');
+          const thermal = getFeatureState(workspace, 'thermal_receipts');
+          return {
+            customFonts: { disabled: !fonts.enabled, globalOff: fonts.source === 'global_disabled' },
+            thermalHeaders: { disabled: !thermal.enabled, globalOff: thermal.source === 'global_disabled' },
+          };
+        })()}
+      />
+
+      <UpgradeModal
+        open={upgradeOpen}
+        onOpenChange={setUpgradeOpen}
+        workspace={workspace}
+        reason="white-label"
+        onUpgraded={onRefresh}
+        onOpenFullBilling={(view) => onNavigate(view)}
+      />
+
+      {/* Quick Add Catalog Item Modal */}
+      <Modal
+        open={quickItemLineKey !== null}
+        onOpenChange={(o) => !o && setQuickItemLineKey(null)}
+        title="Quick Add Catalog Item"
+        description="Save this item or service to your catalog and insert it right into this invoice."
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleCreateQuickItem} className="space-y-3">
+          <div className="grid grid-cols-2 gap-2">
+            {(['goods', 'service'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() =>
+                  setQuickItem((prev) => ({
+                    ...prev,
+                    type: t,
+                    hsnSac: t === 'service' ? '9983' : '8483',
+                    unit: t === 'service' ? 'HRS' : 'PCS',
+                  }))
+                }
+                className={`rounded-lg border py-1.5 text-xs font-semibold capitalize cursor-pointer ${
+                  quickItem.type === t
+                    ? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300'
+                    : 'border-slate-200 text-slate-500 dark:border-slate-700'
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+          <div>
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Item / Service Name *</label>
+            <Input
+              required
+              autoFocus
+              value={quickItem.name}
+              onChange={(e) => setQuickItem({ ...quickItem, name: e.target.value })}
+              placeholder="e.g. Website Design Package"
+              className="mt-1"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">HSN / SAC</label>
+              <Input
+                value={quickItem.hsnSac}
+                onChange={(e) => setQuickItem({ ...quickItem, hsnSac: e.target.value })}
+                placeholder="998314"
+                className="mt-1 font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Unit</label>
+              <Input
+                value={quickItem.unit}
+                onChange={(e) => setQuickItem({ ...quickItem, unit: e.target.value.toUpperCase() })}
+                placeholder="PCS"
+                className="mt-1 font-mono"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Sale Rate ({currency})</label>
+              <Input
+                type="number"
+                min={0}
+                step="any"
+                value={quickItem.salePrice}
+                onChange={(e) => setQuickItem({ ...quickItem, salePrice: Number(e.target.value) })}
+                className="mt-1 font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">GST Slab</label>
+              <Select
+                value={quickItem.gstRate}
+                onChange={(e) => setQuickItem({ ...quickItem, gstRate: Number(e.target.value) })}
+                className="mt-1 font-mono"
+              >
+                {GST_SLABS.map((s) => (
+                  <option key={s} value={s}>
+                    {s}%
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button variant="outline" onClick={() => setQuickItemLineKey(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={creatingItem}>
+              {creatingItem ? 'Adding...' : 'Save & Insert'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

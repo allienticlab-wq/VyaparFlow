@@ -661,7 +661,7 @@ export const Gstr2bReconciliationView: React.FC<{
                       type="number"
                       step="0.01"
                       aria-label={`Electronic Credit Ledger ${f.label}`}
-                      value={ledger[f.key] === 0 ? '' : ledger[f.key]}
+                      value={ledger[f.key] === 0 ? '' : (ledger[f.key] ?? '')}
                       placeholder="0.00"
                       onChange={(e) =>
                         setLedger((prev) => ({

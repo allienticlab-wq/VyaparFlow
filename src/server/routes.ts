@@ -6,6 +6,8 @@ import { db } from '../db/index.ts';
 import {
   auditLogs,
   branches,
+  couponRedemptions,
+  coupons,
   creditDebitNotes,
   emailJobs,
   emailLogs,
@@ -22,18 +24,23 @@ import {
   parties,
   paymentLinks,
   payments,
+  platformSettings,
   projects,
   purchases,
   quotes,
   recurringRules,
+  saasPlans,
   shareLinks,
   stockMovements,
   storeOrders,
+  subscriptionHistory,
   subscriptionInvoices,
   subscriptions,
   timeEntries,
+  userSessions,
   users,
   warehouses,
+  webhookEvents,
 } from '../db/schema.ts';
 import {
   clearSessionCookie,
@@ -64,7 +71,7 @@ import {
   type GstnFilingStage,
   type GstnSyncHistoryEntry,
 } from '../shared/gstn-gstr1.ts';
-import { escapeHtml } from '../shared/scheduler-utils.ts';
+import { escapeHtml, normalizeReminderOffsets } from '../shared/scheduler-utils.ts';
 import {
   encryptSecret,
   hashPassword,
@@ -76,7 +83,10 @@ import {
   verifyClientSessionToken,
   verifyPassword,
   verifyPasswordResetToken,
+  verifySessionToken,
 } from './crypto-utils.ts';
+import { computeCouponDiscount, getEffectiveEntitlements } from './entitlements.ts';
+import { getPlanById, shouldShowPlatformBranding } from '../shared/plans.ts';
 import {
   assertSafeGstnBaseUrl,
   performGstnAuthTokenHandshake,
@@ -86,13 +96,28 @@ import {
 import { dispatchEmail, processEmailJobQueue, scheduleInvoiceReminders } from './mailer.ts';
 import { checkOrgPlanLimit } from './plan-limits.ts';
 import {
+  buildPayglocalCheckoutSession,
   buildPayuCheckoutSession,
   buildZohoPaymentSession,
   getMaskedOrgIntegrations,
   getResolvedOrgIntegrations,
+  isInstantGatewayMode,
+  normalizeGatewayProvider,
+  parsePayuIpnPayload,
+  verifyPayglocalWebhookSignature,
   verifyPayuResponseHash,
   verifyZohoWebhookSignature,
+  type InstantGatewayProvider,
 } from './payment-sdks.ts';
+import { generateInvoiceFromRecurringRule, runDueRecurringInvoices } from './recurring-scheduler.ts';
+import {
+  cleanEmailList,
+  computeDerivedIntervalDays,
+  DEFAULT_SUBJECT_TEMPLATE,
+  isValidEmailList,
+  parseRecurringTemplatePayload,
+  sanitizeSeriesPrefix,
+} from '../shared/recurring.ts';
 import { ensureUserSeeded } from './seed.ts';
 import {
   createSubscriptionRenewalInvoiceAndEmail,
@@ -276,12 +301,19 @@ async function loadSanitizedPortalData(party: typeof parties.$inferSelect) {
     linesByInv.set(line.invoiceId, arr);
   }
 
-  const allowGatewayPayments = await isOrgOwnedByPlatformAdmin(org.id);
+  const [allowGatewayPayments, ent] = await Promise.all([
+    isOrgOwnedByPlatformAdmin(org.id),
+    getEffectiveEntitlements(org.id).catch(() => null),
+  ]);
+  const showPlatformBranding = ent
+    ? shouldShowPlatformBranding(ent.subscription.planSlug, ent.features['custom_branding']?.enabled)
+    : shouldShowPlatformBranding('free', null);
 
   return {
     organization: {
       ...sanitizePortalOrg(org),
       allowGatewayPayments,
+      showPlatformBranding,
     },
     party: sanitizeParty(party),
     invoices: visibleInvoices.map((inv) => ({
@@ -313,10 +345,70 @@ async function markPortalInvoiceViewed(party: typeof parties.$inferSelect, invoi
   return inv.status === 'sent' ? 'viewed' : inv.status;
 }
 
+async function createGatewayCheckoutSession(params: {
+  provider: InstantGatewayProvider;
+  orgId: number;
+  invoice: typeof invoices.$inferSelect;
+  amount: number;
+  party: { name?: string | null; companyName?: string | null; email?: string | null; phone?: string | null } | undefined;
+  txPrefix: string;
+  baseUrl: string;
+  description: string;
+}) {
+  const integrations = await getResolvedOrgIntegrations(params.orgId);
+  const customerName = params.party?.companyName || params.party?.name || 'Customer';
+  const customerEmail = params.party?.email || 'customer@business.in';
+  const customerPhone = params.party?.phone || '9999999999';
+
+  if (params.provider === 'payu') {
+    const session = buildPayuCheckoutSession({
+      integrations,
+      txnid: `${params.txPrefix}${params.invoice.id}_${Date.now().toString(36).toUpperCase()}`,
+      amount: params.amount,
+      productinfo: `Invoice ${params.invoice.invoiceNumber}`,
+      firstname: (params.party?.name || 'Customer').split(' ')[0] || 'Customer',
+      email: customerEmail,
+      phone: customerPhone,
+      callbackBaseUrl: params.baseUrl,
+      udf1: String(params.orgId),
+      udf2: String(params.invoice.id),
+      udf3: params.invoice.invoiceNumber,
+    });
+    return { invoiceNumber: params.invoice.invoiceNumber, ...session };
+  }
+
+  if (params.provider === 'payglocal') {
+    const session = await buildPayglocalCheckoutSession({
+      integrations,
+      invoiceId: params.invoice.id,
+      orgId: params.orgId,
+      invoiceNumber: params.invoice.invoiceNumber,
+      amount: params.amount,
+      currency: params.invoice.currency,
+      customerName,
+      customerEmail,
+      description: params.description,
+      callbackBaseUrl: params.baseUrl,
+    });
+    return { invoiceNumber: params.invoice.invoiceNumber, ...session };
+  }
+
+  const session = await buildZohoPaymentSession({
+    integrations,
+    invoiceNumber: params.invoice.invoiceNumber,
+    amount: params.amount,
+    currency: params.invoice.currency,
+    customerName,
+    customerEmail,
+    description: params.description,
+  });
+  return { invoiceNumber: params.invoice.invoiceNumber, ...session };
+}
+
 async function initiatePortalInvoiceSdk(
   party: typeof parties.$inferSelect,
   invoiceId: number,
-  provider: 'payu' | 'zoho_payments',
+  provider: InstantGatewayProvider,
   baseUrl: string,
 ) {
   const [inv] = await db
@@ -329,30 +421,16 @@ async function initiatePortalInvoiceSdk(
   if (!(await isOrgOwnedByPlatformAdmin(inv.orgId))) {
     return 'forbidden' as const;
   }
-  const integrations = await getResolvedOrgIntegrations(inv.orgId);
-  if (provider === 'payu') {
-    const session = buildPayuCheckoutSession({
-      integrations,
-      txnid: `PTL${inv.id}_${Date.now().toString(36).toUpperCase()}`,
-      amount: inv.balanceDue,
-      productinfo: `Invoice ${inv.invoiceNumber}`,
-      firstname: (party.name || 'Customer').split(' ')[0] || 'Customer',
-      email: party.email || 'customer@business.in',
-      phone: party.phone || '9999999999',
-      callbackBaseUrl: baseUrl,
-    });
-    return { invoiceNumber: inv.invoiceNumber, ...session };
-  }
-  const session = await buildZohoPaymentSession({
-    integrations,
-    invoiceNumber: inv.invoiceNumber,
+  return createGatewayCheckoutSession({
+    provider,
+    orgId: inv.orgId,
+    invoice: inv,
     amount: inv.balanceDue,
-    currency: inv.currency,
-    customerName: party.companyName || party.name || 'Customer',
-    customerEmail: party.email || 'customer@business.in',
+    party,
+    txPrefix: 'PTL',
+    baseUrl,
     description: `Portal Payment for GST Invoice ${inv.invoiceNumber}`,
   });
-  return { invoiceNumber: inv.invoiceNumber, ...session };
 }
 
 async function payPortalInvoice(
@@ -370,11 +448,11 @@ async function payPortalInvoice(
   }
   const modeStr = String(rawMode || 'upi');
   const allowGateway = await isOrgOwnedByPlatformAdmin(inv.orgId);
-  if ((modeStr === 'payu' || modeStr === 'zoho_payments') && !allowGateway) {
+  if (isInstantGatewayMode(modeStr) && !allowGateway) {
     return 'forbidden' as const;
   }
   const mode =
-    modeStr === 'zoho_payments' || modeStr === 'payu' || modeStr === 'bank_transfer' || modeStr === 'upi'
+    isInstantGatewayMode(modeStr) || modeStr === 'bank_transfer' || modeStr === 'upi'
       ? modeStr
       : 'upi';
   const payAmt = inv.balanceDue;
@@ -647,11 +725,21 @@ export function createApiRouter(): Router {
         isPlatformAdmin: true,
       });
 
+      const adminSessionId = `sid_${crypto.randomBytes(16).toString('hex')}`;
+      await db.insert(userSessions).values({
+        sessionId: adminSessionId,
+        userId: createdAdmin.id,
+        ipAddress: (req.ip || req.socket.remoteAddress || '').slice(0, 64),
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 240),
+        expiresAt: new Date(Date.now() + 12 * 3600_000),
+      }).catch(() => {});
+
       const token = signSessionToken({
         uid: createdAdmin.uid,
         userId: createdAdmin.id,
         email: createdAdmin.email,
         name: createdAdmin.name,
+        sid: adminSessionId,
       });
 
       setSessionCookie(req, res, token);
@@ -778,11 +866,21 @@ export function createApiRouter(): Router {
         console.error('Welcome email dispatch failed:', mailErr);
       });
 
+      const regSessionId = `sid_${crypto.randomBytes(16).toString('hex')}`;
+      await db.insert(userSessions).values({
+        sessionId: regSessionId,
+        userId: userRow.id,
+        ipAddress: (req.ip || req.socket.remoteAddress || '').slice(0, 64),
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 240),
+        expiresAt: new Date(Date.now() + 12 * 3600_000),
+      }).catch(() => {});
+
       const token = signSessionToken({
         uid: userRow.uid,
         userId: userRow.id,
         email: userRow.email,
         name: userRow.name,
+        sid: regSessionId,
       });
 
       setSessionCookie(req, res, token);
@@ -947,6 +1045,7 @@ export function createApiRouter(): Router {
         .update(users)
         .set({ passwordHash: newHash })
         .where(eq(users.id, userRow.id));
+      await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.userId, userRow.id)).catch(() => {});
       res.json({ ok: true, message: 'Password updated successfully. You can now sign in with your new password.' });
     } catch (err) {
       console.error('Reset password error:', err);
@@ -979,11 +1078,21 @@ export function createApiRouter(): Router {
       await db.update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, userRow.id));
       await ensureUserSeeded(userRow.id, userRow.email, userRow.name);
 
+      const loginSessionId = `sid_${crypto.randomBytes(16).toString('hex')}`;
+      await db.insert(userSessions).values({
+        sessionId: loginSessionId,
+        userId: userRow.id,
+        ipAddress: (req.ip || req.socket.remoteAddress || '').slice(0, 64),
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 240),
+        expiresAt: new Date(Date.now() + 12 * 3600_000),
+      }).catch(() => {});
+
       const token = signSessionToken({
         uid: userRow.uid,
         userId: userRow.id,
         email: userRow.email,
         name: userRow.name,
+        sid: loginSessionId,
       });
 
       setSessionCookie(req, res, token);
@@ -1023,11 +1132,15 @@ export function createApiRouter(): Router {
         res.status(400).json({ error: 'Current password is incorrect.' });
         return;
       }
+    } else if (!req.dbUserId) {
+      res.status(403).json({ error: 'Re-authentication required.' });
+      return;
     }
     await db
       .update(users)
       .set({ passwordHash: hashPassword(parsed.data.newPassword) })
       .where(eq(users.id, userRow.id));
+    await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.userId, userRow.id));
     res.json({ ok: true });
   });
 
@@ -1099,11 +1212,22 @@ export function createApiRouter(): Router {
       return [u];
     });
 
+    await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.userId, userRow.id)).catch(() => {});
+    const credSessionId = `sid_${crypto.randomBytes(16).toString('hex')}`;
+    await db.insert(userSessions).values({
+      sessionId: credSessionId,
+      userId: updatedUser!.id,
+      ipAddress: (req.ip || req.socket.remoteAddress || '').slice(0, 64),
+      userAgent: String(req.headers['user-agent'] || '').slice(0, 240),
+      expiresAt: new Date(Date.now() + 12 * 3600_000),
+    }).catch(() => {});
+
     const token = signSessionToken({
       uid: updatedUser!.uid,
       userId: updatedUser!.id,
       email: updatedUser!.email,
       name: updatedUser!.name,
+      sid: credSessionId,
     });
     setSessionCookie(req, res, token);
 
@@ -1137,7 +1261,23 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/auth/logout', (req: Request, res: Response) => {
+  router.post('/auth/logout', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.headers.authorization;
+      let token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!token && req.headers.cookie) {
+        const match = req.headers.cookie.match(/(?:^|;\s*)vf_session=([^;]+)/);
+        if (match?.[1]) token = decodeURIComponent(match[1]);
+      }
+      if (token) {
+        const payload = verifySessionToken(token);
+        if (payload?.sid) {
+          await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.sessionId, payload.sid)).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore revoke errors during logout
+    }
     clearSessionCookie(req, res);
     res.json({ ok: true });
   });
@@ -1293,6 +1433,8 @@ export function createApiRouter(): Router {
               payuMode: maskedIntegrations.payuMode,
               zohoEnabled: maskedIntegrations.zohoEnabled,
               zohoMode: maskedIntegrations.zohoMode,
+              payglocalEnabled: maskedIntegrations.payglocalEnabled,
+              payglocalMode: maskedIntegrations.payglocalMode,
               emailProvider: maskedIntegrations.emailProvider,
               irpEnabled: maskedIntegrations.irpEnabled,
               irpMode: maskedIntegrations.irpMode,
@@ -1303,11 +1445,50 @@ export function createApiRouter(): Router {
         memberUserIds.length > 0 ? await db.select().from(users).where(inArray(users.id, memberUserIds)) : [];
       const userMap = new Map(linkedUsers.map((u) => [u.id, u]));
 
+      const [ent, platformRows] = await Promise.all([
+        getEffectiveEntitlements(orgId).catch(() => null),
+        db.select().from(platformSettings).limit(1).catch(() => []),
+      ]);
+      const pSettings = platformRows[0];
+      const customBrandingEnabled = ent
+        ? Boolean(ent.features['custom_branding']?.enabled)
+        : !shouldShowPlatformBranding(activeSub?.planId, null);
+      const showPlatformBranding = shouldShowPlatformBranding(
+        ent?.subscription.planSlug ?? activeSub?.planId ?? 'free',
+        ent ? customBrandingEnabled : null,
+      );
+
       res.json({
-        organization: org,
+        organization: {
+          ...org,
+          showPlatformBranding,
+        },
         role: req.orgRole,
         subscription: activeSub,
         subscriptionInvoices: orgSubscriptionInvoices,
+        entitlements: {
+          customBranding: !showPlatformBranding,
+          showPlatformBranding,
+          planSlug: ent?.subscription.planSlug ?? activeSub?.planId ?? 'free',
+          planName: ent?.subscription.planName ?? getPlanById(activeSub?.planId).name,
+          features: ent?.features ?? {},
+          limits: ent?.limits ?? {},
+        },
+        platform: pSettings
+          ? {
+              platformName: pSettings.platformName,
+              tagline: pSettings.tagline,
+              primaryColor: pSettings.primaryColor,
+              defaultCurrency: pSettings.defaultCurrency,
+              supportEmail: pSettings.supportEmail,
+              supportPhone: pSettings.supportPhone,
+              registrationEnabled: pSettings.registrationEnabled,
+              maintenanceMode: pSettings.maintenanceMode,
+              maintenanceMessage: pSettings.maintenanceMessage,
+              termsUrl: pSettings.termsUrl,
+              privacyUrl: pSettings.privacyUrl,
+            }
+          : undefined,
         integrations: safeIntegrations,
         branches: orgBranches,
         warehouses: orgWarehouses,
@@ -1402,10 +1583,11 @@ export function createApiRouter(): Router {
 
   router.post('/subscription/checkout', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
-      planId: z.enum(['free', 'starter', 'growth', 'enterprise']),
-      billingCycle: z.enum(['monthly', 'annual']),
-      provider: z.enum(['payu', 'zoho_payments']).default('payu'),
+      planId: z.string().min(2).max(60),
+      billingCycle: z.enum(['monthly', 'quarterly', 'half_yearly', 'annual', 'lifetime']),
+      provider: z.enum(['payu', 'zoho_payments', 'payglocal']).default('payu'),
       gatewayRef: z.string().optional(),
+      couponCode: z.string().max(40).optional(),
       pendingInvoiceId: z.number().int().positive().optional(),
     });
     const parsed = schema.safeParse(req.body);
@@ -1415,35 +1597,109 @@ export function createApiRouter(): Router {
     }
 
     const orgId = req.orgId!;
-    const planId: PlanId = parsed.data.planId;
-    const billingCycle: BillingCycle = parsed.data.billingCycle;
-    const isFree = planId === 'free';
-    const subtotalInr = isFree ? 0 : getPlanPriceInr(planId, billingCycle);
-    const gstInr = isFree ? 0 : Math.round(subtotalInr * 0.18 * 100) / 100;
+    const planSlug = parsed.data.planId.trim().toLowerCase();
+    const billingCycle = parsed.data.billingCycle;
+
+    // Look up DB-driven plan first; fall back to static pricing for legacy slugs
+    const [dbPlan] = await db.select().from(saasPlans).where(eq(saasPlans.slug, planSlug));
+    const isFree = dbPlan ? dbPlan.isFree : planSlug === 'free';
+    const taxRatePct = dbPlan ? Number(dbPlan.taxRatePercent ?? 18) : 18;
+
+    let listPriceInr = 0;
+    if (!isFree) {
+      if (dbPlan) {
+        if (billingCycle === 'monthly') listPriceInr = Number(dbPlan.monthlyPriceInr);
+        else if (billingCycle === 'quarterly') listPriceInr = Number(dbPlan.quarterlyPriceInr) || Number(dbPlan.monthlyPriceInr) * 3;
+        else if (billingCycle === 'half_yearly') listPriceInr = Number(dbPlan.halfYearlyPriceInr) || Number(dbPlan.monthlyPriceInr) * 6;
+        else if (billingCycle === 'annual') listPriceInr = Number(dbPlan.annualPriceInr) || Number(dbPlan.monthlyPriceInr) * 12;
+        else if (billingCycle === 'lifetime') listPriceInr = Number(dbPlan.lifetimePriceInr) || Number(dbPlan.annualPriceInr) * 3;
+      } else {
+        const legacyCycle: BillingCycle = billingCycle === 'annual' || billingCycle === 'lifetime' ? 'annual' : 'monthly';
+        listPriceInr = getPlanPriceInr(planSlug as PlanId, legacyCycle);
+      }
+    }
+
+    let appliedCoupon: typeof coupons.$inferSelect | null = null;
+    let discountInr = 0;
+    let extraTrialDays = 0;
+    const rawCode = parsed.data.couponCode?.trim().toUpperCase();
+    if (rawCode && !isFree) {
+      const [found] = await db.select().from(coupons).where(eq(coupons.code, rawCode));
+      if (!found || !found.isActive) {
+        res.status(400).json({ error: 'Invalid or inactive coupon code.' });
+        return;
+      }
+      const nowMs = Date.now();
+      if ((found.validFrom && nowMs < new Date(found.validFrom).getTime()) || (found.validUntil && nowMs > new Date(found.validUntil).getTime())) {
+        res.status(400).json({ error: 'This coupon has expired or is not yet active.' });
+        return;
+      }
+      if (found.maxRedemptions > 0 && found.redeemedCount >= found.maxRedemptions) {
+        res.status(400).json({ error: 'This coupon has reached its redemption limit.' });
+        return;
+      }
+      if (found.applicablePlanIds.length > 0 && !found.applicablePlanIds.includes(planSlug)) {
+        res.status(400).json({ error: 'This coupon is not valid for the selected plan.' });
+        return;
+      }
+      if (found.discountType === 'trial_days') {
+        extraTrialDays = Math.max(0, Math.round(found.discountValue));
+      } else {
+        discountInr = computeCouponDiscount({
+          subtotalInr: listPriceInr,
+          discountType: found.discountType,
+          discountValue: found.discountValue,
+          minPurchaseInr: found.minPurchaseInr,
+        });
+      }
+      appliedCoupon = found;
+    }
+
+    const subtotalInr = Math.max(0, Math.round((listPriceInr - discountInr) * 100) / 100);
+    const gstInr = isFree ? 0 : Math.round(subtotalInr * (taxRatePct / 100) * 100) / 100;
     const totalInr = isFree ? 0 : Math.round((subtotalInr + gstInr) * 100) / 100;
 
     const now = new Date();
-    const periodDays = isFree ? 3650 : billingCycle === 'annual' ? 365 : 30;
-    const periodEnd = new Date(now.getTime() + periodDays * 86400_000);
+    const baseDays = isFree
+      ? 3650
+      : billingCycle === 'lifetime'
+        ? 36500
+        : billingCycle === 'annual'
+          ? 365
+          : billingCycle === 'half_yearly'
+            ? 182
+            : billingCycle === 'quarterly'
+              ? 90
+              : 30;
+    const periodEnd = new Date(now.getTime() + (baseDays + extraTrialDays) * 86400_000);
     const ref = isFree
       ? `FREE-PLAN-${crypto.randomBytes(3).toString('hex').toUpperCase()}`
       : parsed.data.gatewayRef?.trim() ||
-        `${parsed.data.provider === 'zoho_payments' ? 'ZPAY' : 'PAYU'}-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        `${parsed.data.provider.toUpperCase().slice(0, 4)}-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
-    let [sub] = await db.select().from(subscriptions).where(eq(subscriptions.orgId, orgId));
+    const [existingSub] = await db.select().from(subscriptions).where(eq(subscriptions.orgId, orgId));
+    const prevPlanId = existingSub?.planId ?? '';
+    const prevStatus = existingSub?.status ?? '';
+
+    let sub = existingSub;
     if (sub) {
       const [updated] = await db
         .update(subscriptions)
         .set({
-          planId,
+          planId: planSlug,
+          planVersion: dbPlan?.version ?? sub.planVersion ?? 1,
           billingCycle,
           status: 'active',
-          priceInr: subtotalInr,
+          priceInr: listPriceInr,
           currentPeriodStart: now,
           currentPeriodEnd: periodEnd,
+          graceEndsAt: null,
+          cancelledAt: null,
+          cancelAtPeriodEnd: false,
+          couponCode: appliedCoupon?.code ?? '',
           paymentProvider: isFree ? 'free' : parsed.data.provider,
           lastPaymentRef: ref,
-          autoRenew: !isFree,
+          autoRenew: !isFree && billingCycle !== 'lifetime',
           updatedAt: now,
         })
         .where(eq(subscriptions.id, sub.id))
@@ -1454,16 +1710,18 @@ export function createApiRouter(): Router {
         .insert(subscriptions)
         .values({
           orgId,
-          planId,
+          planId: planSlug,
+          planVersion: dbPlan?.version ?? 1,
           billingCycle,
           status: 'active',
-          priceInr: subtotalInr,
+          priceInr: listPriceInr,
           trialEndsAt: now,
           currentPeriodStart: now,
           currentPeriodEnd: periodEnd,
+          couponCode: appliedCoupon?.code ?? '',
           paymentProvider: isFree ? 'free' : parsed.data.provider,
           lastPaymentRef: ref,
-          autoRenew: !isFree,
+          autoRenew: !isFree && billingCycle !== 'lifetime',
         })
         .returning();
       sub = created;
@@ -1506,9 +1764,11 @@ export function createApiRouter(): Router {
           orgId,
           subscriptionId: sub.id,
           receiptNumber,
-          planId,
+          planId: planSlug,
           billingCycle,
           subtotalInr,
+          discountInr,
+          couponCode: appliedCoupon?.code ?? '',
           gstInr,
           totalInr,
           paymentProvider: isFree ? 'free' : parsed.data.provider,
@@ -1520,21 +1780,51 @@ export function createApiRouter(): Router {
       receipt = createdReceipt;
     }
 
+    if (appliedCoupon) {
+      await db.insert(couponRedemptions).values({
+        couponId: appliedCoupon.id,
+        orgId,
+        userId: req.dbUserId!,
+        invoiceId: receipt.id,
+        discountAppliedInr: discountInr,
+      }).catch(() => {});
+      await db
+        .update(coupons)
+        .set({ redeemedCount: sql`${coupons.redeemedCount} + 1` })
+        .where(eq(coupons.id, appliedCoupon.id))
+        .catch(() => {});
+    }
+
+    await db.insert(subscriptionHistory).values({
+      orgId,
+      subscriptionId: sub.id,
+      eventType: isFree ? 'downgraded' : prevPlanId === planSlug ? 'renewed' : 'upgraded',
+      fromPlanId: prevPlanId,
+      toPlanId: planSlug,
+      fromStatus: prevStatus,
+      toStatus: 'active',
+      actorEmail: req.user?.email || 'system',
+      notes: appliedCoupon ? `Coupon ${appliedCoupon.code} applied (₹${discountInr} off)` : '',
+      metadata: { billingCycle, totalInr: receipt.totalInr, receiptNumber: receipt.receiptNumber },
+    }).catch(() => {});
+
     await db.insert(notifications).values({
       orgId,
       userId: req.dbUserId!,
       title: isFree ? 'Switched to Free Forever Plan' : 'Commercial Plan Activated',
       message: isFree
         ? `Your workspace is now on the Free Forever plan (₹0/month).`
-        : `Activated ${planId.toUpperCase()} (${billingCycle}) — Receipt ${receipt.receiptNumber} (${formatINR(receipt.totalInr)} incl. 18% GST).`,
+        : `Activated ${(dbPlan?.name || planSlug).toUpperCase()} (${billingCycle}) — Receipt ${receipt.receiptNumber} (${formatINR(receipt.totalInr)} incl. ${taxRatePct}% GST).`,
       category: 'success',
       linkView: 'billing',
     });
 
     await logAudit(req, orgId, isFree ? 'SUBSCRIPTION_SWITCHED_FREE' : 'SUBSCRIPTION_UPGRADED', 'subscription', sub.id, {
-      planId,
+      planId: planSlug,
       billingCycle,
       provider: isFree ? 'free' : parsed.data.provider,
+      couponCode: appliedCoupon?.code ?? '',
+      discountInr,
       totalInr: receipt.totalInr,
       receiptNumber: receipt.receiptNumber,
     });
@@ -1788,7 +2078,7 @@ export function createApiRouter(): Router {
       return;
     }
     const schema = z.object({
-      paymentProvider: z.enum(['payu', 'zoho_payments', 'bank_transfer', 'upi', 'manual']).default('manual'),
+      paymentProvider: z.enum(['payu', 'zoho_payments', 'payglocal', 'bank_transfer', 'upi', 'manual']).default('manual'),
       gatewayRef: z.string().max(120).optional(),
     });
     const parsed = schema.safeParse(req.body ?? {});
@@ -2035,17 +2325,62 @@ export function createApiRouter(): Router {
   router.put('/organization', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     try {
       const orgId = req.orgId!;
-      const body = req.body as Record<string, unknown>;
-      const updates: Record<string, unknown> = {};
-      const allowedFields = [
-        'name', 'legalName', 'gstin', 'pan', 'stateCode', 'address', 'city', 'pincode',
-        'phone', 'email', 'website', 'logoUrl', 'brandColor', 'upiVpa', 'upiPayeeName', 'bankDetails',
-        'isComposition', 'eInvoiceEnabled', 'eInvoiceThresholdCr', 'defaultCurrency',
-        'defaultNotes', 'defaultTerms', 'signatureName', 'invoiceTemplate', 'reminderConfig',
-        'currenciesConfig',
-      ];
-      for (const f of allowedFields) {
-        if (body[f] !== undefined) updates[f] = body[f];
+      const orgUpdateSchema = z.object({
+        name: z.string().min(1).max(160).optional(),
+        legalName: z.string().min(1).max(200).optional(),
+        gstin: z.string().max(20).optional(),
+        pan: z.string().max(20).optional(),
+        stateCode: z.string().max(4).optional(),
+        address: z.string().max(500).optional(),
+        city: z.string().max(100).optional(),
+        pincode: z.string().max(12).optional(),
+        phone: z.string().max(30).optional(),
+        email: z.string().email().or(z.literal('')).optional(),
+        website: z.string().max(250).optional(),
+        logoUrl: z.string().max(510_000).optional(),
+        brandColor: z.string().regex(/^#[0-9a-fA-F]{3,8}$/).optional(),
+        upiVpa: z.string().max(120).optional(),
+        upiPayeeName: z.string().max(160).optional(),
+        bankDetails: z.object({
+          bankName: z.string().max(120).default(''),
+          accountNo: z.string().max(40).default(''),
+          ifsc: z.string().max(20).default(''),
+          branch: z.string().max(120).default(''),
+        }).optional(),
+        isComposition: z.boolean().optional(),
+        eInvoiceEnabled: z.boolean().optional(),
+        eInvoiceThresholdCr: z.number().min(0).max(10000).optional(),
+        defaultCurrency: z.string().min(3).max(5).optional(),
+        defaultNotes: z.string().max(2000).optional(),
+        defaultTerms: z.string().max(4000).optional(),
+        signatureName: z.string().max(120).optional(),
+        invoiceTemplate: z.string().max(80).optional(),
+        reminderConfig: z.object({
+          enabled: z.boolean(),
+          offsets: z.array(z.number().int().min(-30).max(180)).max(12),
+          quietHoursStart: z.number().int().min(0).max(23),
+          quietHoursEnd: z.number().int().min(0).max(23),
+          maxPerMinute: z.number().int().min(1).max(200),
+          sendHourIst: z.number().int().min(0).max(23).optional(),
+          stopOnPayment: z.boolean().optional(),
+        }).optional(),
+        currenciesConfig: z.array(z.object({
+          code: z.string().min(3).max(5),
+          symbol: z.string().min(1).max(6),
+          rateToInr: z.number().positive(),
+        })).max(30).optional(),
+      });
+      const parsed = orgUpdateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid business profile payload' });
+        return;
+      }
+      const updates: Record<string, unknown> = { ...parsed.data };
+      if (parsed.data.reminderConfig) {
+        updates['reminderConfig'] = {
+          ...parsed.data.reminderConfig,
+          offsets: normalizeReminderOffsets(parsed.data.reminderConfig.offsets),
+        };
       }
       if (updates['logoUrl'] !== undefined) {
         const rawLogo = typeof updates['logoUrl'] === 'string' ? updates['logoUrl'].trim() : '';
@@ -2176,6 +2511,97 @@ export function createApiRouter(): Router {
     res.json(updated);
   });
 
+  // ---------------- TENANT ADMIN: OWN EMAIL / SMTP SETTINGS ----------------
+  router.get('/org/email-settings', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const masked = await getMaskedOrgIntegrations(req.orgId!);
+    res.json({
+      emailProvider: masked.emailProvider,
+      smtpHost: masked.smtpHost,
+      smtpPort: masked.smtpPort,
+      smtpUser: masked.smtpUser,
+      hasSmtpPass: masked.hasSmtpPass,
+      smtpPassMasked: masked.smtpPassMasked,
+      smtpFrom: masked.smtpFrom,
+      hasResendApiKey: masked.hasResendApiKey,
+      resendApiKeyMasked: masked.resendApiKeyMasked,
+    });
+  });
+
+  router.put('/org/email-settings', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      emailProvider: z.enum(['sandbox', 'smtp', 'resend']).optional(),
+      smtpHost: z.string().max(200).optional(),
+      smtpPort: z.number().int().min(1).max(65535).optional(),
+      smtpUser: z.string().max(200).optional(),
+      smtpPass: z.string().max(300).optional(),
+      smtpFrom: z.string().max(200).optional(),
+      resendApiKey: z.string().max(300).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid email configuration' });
+      return;
+    }
+    const orgId = req.orgId!;
+    const d = parsed.data;
+    const [existing] = await db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId));
+    const values = {
+      orgId,
+      emailProvider: d.emailProvider ?? existing?.emailProvider ?? 'sandbox',
+      smtpHost: d.smtpHost !== undefined ? d.smtpHost.trim() : existing?.smtpHost ?? '',
+      smtpPort: d.smtpPort ?? existing?.smtpPort ?? 587,
+      smtpUser: d.smtpUser !== undefined ? d.smtpUser.trim() : existing?.smtpUser ?? '',
+      smtpPassEnc: d.smtpPass && !d.smtpPass.includes('••') ? encryptSecret(d.smtpPass) : existing?.smtpPassEnc ?? '',
+      smtpFrom: d.smtpFrom !== undefined ? d.smtpFrom.trim() : existing?.smtpFrom ?? '',
+      resendApiKeyEnc:
+        d.resendApiKey && !d.resendApiKey.includes('••') ? encryptSecret(d.resendApiKey.trim()) : existing?.resendApiKeyEnc ?? '',
+      updatedAt: new Date(),
+    };
+    if (existing) {
+      await db.update(orgIntegrations).set(values).where(eq(orgIntegrations.id, existing.id));
+    } else {
+      await db.insert(orgIntegrations).values(values);
+    }
+    await logAudit(req, orgId, 'ORG_EMAIL_SETTINGS_UPDATED', 'org_integrations', orgId, {
+      emailProvider: values.emailProvider,
+      smtpHost: values.smtpHost,
+    });
+    const masked = await getMaskedOrgIntegrations(orgId);
+    res.json({
+      emailProvider: masked.emailProvider,
+      smtpHost: masked.smtpHost,
+      smtpPort: masked.smtpPort,
+      smtpUser: masked.smtpUser,
+      hasSmtpPass: masked.hasSmtpPass,
+      smtpPassMasked: masked.smtpPassMasked,
+      smtpFrom: masked.smtpFrom,
+      hasResendApiKey: masked.hasResendApiKey,
+      resendApiKeyMasked: masked.resendApiKeyMasked,
+    });
+  });
+
+  router.post('/org/email-settings/test', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({ recipientEmail: z.string().trim().email().optional() });
+    const parsed = schema.safeParse(req.body ?? {});
+    const to = parsed.success && parsed.data.recipientEmail ? parsed.data.recipientEmail : req.user?.email || '';
+    if (!to) {
+      res.status(400).json({ error: 'Recipient email address is required.' });
+      return;
+    }
+    const resolved = await getResolvedOrgIntegrations(req.orgId!);
+    const log = await dispatchEmail({
+      orgId: req.orgId!,
+      recipientEmail: to,
+      subject: 'VyaparFlow — Email Settings Test',
+      bodyHtml: `<p>Your workspace email provider (<strong>${escapeHtml(resolved.emailProvider.toUpperCase())}</strong>) is configured and ready.</p>`,
+      templateEvent: 'org_email_test',
+    });
+    res.json({
+      ok: log.status !== 'failed',
+      message: log.status === 'failed' ? `Email test failed: ${log.errorMessage}` : `Test email dispatched via ${log.provider.toUpperCase()} to ${to}.`,
+    });
+  });
+
   // ---------------- ADMIN PORTAL: USERS, API INTEGRATIONS & SERIES ----------------
   router.get('/admin/integrations', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const masked = await getMaskedOrgIntegrations(req.orgId!);
@@ -2193,6 +2619,11 @@ export function createApiRouter(): Router {
       zohoAccountId: z.string().optional(),
       zohoApiKey: z.string().optional(),
       zohoWebhookSecret: z.string().optional(),
+      payglocalEnabled: z.boolean().optional(),
+      payglocalMode: z.enum(['sandbox', 'live']).optional(),
+      payglocalMerchantId: z.string().optional(),
+      payglocalApiKey: z.string().optional(),
+      payglocalWebhookSecret: z.string().optional(),
       emailProvider: z.enum(['sandbox', 'smtp', 'resend']).optional(),
       smtpHost: z.string().optional(),
       smtpPort: z.number().int().positive().optional(),
@@ -2234,6 +2665,17 @@ export function createApiRouter(): Router {
         d.zohoWebhookSecret && !d.zohoWebhookSecret.includes('••')
           ? encryptSecret(d.zohoWebhookSecret.trim())
           : existing?.zohoWebhookSecretEnc ?? '',
+      payglocalEnabled: d.payglocalEnabled ?? existing?.payglocalEnabled ?? true,
+      payglocalMode: d.payglocalMode ?? existing?.payglocalMode ?? 'sandbox',
+      payglocalMerchantId: d.payglocalMerchantId !== undefined ? d.payglocalMerchantId.trim() : existing?.payglocalMerchantId ?? '',
+      payglocalApiKeyEnc:
+        d.payglocalApiKey && !d.payglocalApiKey.includes('••')
+          ? encryptSecret(d.payglocalApiKey.trim())
+          : existing?.payglocalApiKeyEnc ?? '',
+      payglocalWebhookSecretEnc:
+        d.payglocalWebhookSecret && !d.payglocalWebhookSecret.includes('••')
+          ? encryptSecret(d.payglocalWebhookSecret.trim())
+          : existing?.payglocalWebhookSecretEnc ?? '',
       emailProvider: d.emailProvider ?? existing?.emailProvider ?? 'sandbox',
       smtpHost: d.smtpHost !== undefined ? d.smtpHost.trim() : existing?.smtpHost ?? '',
       smtpPort: d.smtpPort ?? existing?.smtpPort ?? 587,
@@ -2266,15 +2708,54 @@ export function createApiRouter(): Router {
     await logAudit(req, orgId, 'ADMIN_INTEGRATIONS_UPDATED', 'org_integrations', orgId, {
       payuMode: values.payuMode,
       zohoMode: values.zohoMode,
+      payglocalMode: values.payglocalMode,
       emailProvider: values.emailProvider,
       irpMode: values.irpMode,
     });
     res.json(await getMaskedOrgIntegrations(orgId));
   });
 
+  router.get('/admin/integrations/payu/webhooks', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const orgId = req.orgId!;
+    const resolved = await getResolvedOrgIntegrations(orgId);
+    const configuredBase = process.env['APP_URL'];
+    const baseUrl =
+      configuredBase && configuredBase !== 'MY_APP_URL'
+        ? configuredBase.replace(/\/$/, '')
+        : `${req.protocol}://${req.get('host')}`;
+    const recent = await db
+      .select({
+        id: webhookEvents.id,
+        eventId: webhookEvents.eventId,
+        eventType: webhookEvents.eventType,
+        status: webhookEvents.status,
+        payloadHash: webhookEvents.payloadHash,
+        createdAt: webhookEvents.createdAt,
+      })
+      .from(webhookEvents)
+      .where(eq(webhookEvents.provider, 'payu'))
+      .orderBy(desc(webhookEvents.createdAt))
+      .limit(20);
+
+    res.json({
+      webhookUrl: `${baseUrl}/api/webhooks/payu`,
+      ipnUrl: `${baseUrl}/api/webhooks/payu/ipn`,
+      configured: Boolean(resolved.payuMerchantKey && resolved.payuMerchantSalt),
+      mode: resolved.payuMode,
+      recentEvents: recent.map((e) => ({
+        id: e.id,
+        eventId: e.eventId,
+        eventType: e.eventType,
+        status: e.status,
+        payloadHashPrefix: e.payloadHash ? e.payloadHash.slice(0, 12) : '',
+        createdAt: e.createdAt.toISOString(),
+      })),
+    });
+  });
+
   router.post('/admin/integrations/test-sdk', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
-      target: z.enum(['payu', 'zoho_payments', 'email', 'irp']),
+      target: z.enum(['payu', 'zoho_payments', 'payglocal', 'email', 'irp']),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -2317,6 +2798,27 @@ export function createApiRouter(): Router {
         ok: true,
         message: `Zoho Payments ${session.mode.toUpperCase()} SDK ready (Session: ${session.sessionId}).`,
         sessionId: session.sessionId,
+      });
+      return;
+    }
+
+    if (parsed.data.target === 'payglocal') {
+      const session = await buildPayglocalCheckoutSession({
+        integrations: resolved,
+        invoiceId: 0,
+        orgId,
+        invoiceNumber: 'TEST-PGL-01',
+        amount: 100,
+        currency: 'INR',
+        customerName: req.user?.name || 'Admin',
+        customerEmail: req.user?.email || 'admin@business.in',
+        description: 'Admin Portal PayGlocal SDK Check',
+        callbackBaseUrl: 'https://vyaparflow.allienticlab.in',
+      });
+      res.json({
+        ok: true,
+        message: `PayGlocal ${session.mode.toUpperCase()} ready (${session.isConfigured ? 'Merchant ID & API Key loaded' : 'Using built-in Test Mode'}, GID: ${session.gid}).`,
+        gid: session.gid,
       });
       return;
     }
@@ -2370,12 +2872,26 @@ export function createApiRouter(): Router {
 
     let [userRow] = await db.select().from(users).where(eq(users.email, emailLower));
     if (userRow) {
-      const [updated] = await db
-        .update(users)
-        .set({ name: parsed.data.displayName.trim(), passwordHash: passHash, isActive: true })
-        .where(eq(users.id, userRow.id))
-        .returning();
-      userRow = updated;
+      // Prevent cross-tenant account takeover: tenant Admins cannot reset password/status/name of an existing global user.
+      if (!req.isPlatformAdmin) {
+        const [alreadyMember] = await db
+          .select()
+          .from(orgMembers)
+          .where(and(eq(orgMembers.orgId, orgId), eq(orgMembers.email, emailLower)));
+        if (!alreadyMember) {
+          res.status(409).json({
+            error: 'A user with this email already exists on the platform. Use "Invite Member" to add them without altering their password.',
+          });
+          return;
+        }
+      } else {
+        const [updated] = await db
+          .update(users)
+          .set({ name: parsed.data.displayName.trim(), passwordHash: passHash, isActive: true })
+          .where(eq(users.id, userRow.id))
+          .returning();
+        userRow = updated;
+      }
     } else {
       const [created] = await db
         .insert(users)
@@ -2464,12 +2980,25 @@ export function createApiRouter(): Router {
       .returning();
 
     if (member.userId) {
+      // Only mutate the global users record if caller is Platform Admin OR the user belongs solely to this org.
+      const memberships = await db.select({ orgId: orgMembers.orgId }).from(orgMembers).where(eq(orgMembers.userId, member.userId));
+      const isSharedAcrossOrgs = memberships.some((m) => m.orgId !== req.orgId!);
       const userUpdates: Record<string, unknown> = {};
-      if (parsed.data.displayName) userUpdates['name'] = parsed.data.displayName;
-      if (parsed.data.status) userUpdates['isActive'] = parsed.data.status === 'active';
-      if (parsed.data.newPassword) userUpdates['passwordHash'] = hashPassword(parsed.data.newPassword);
+      if (!isSharedAcrossOrgs || req.isPlatformAdmin) {
+        if (parsed.data.displayName) userUpdates['name'] = parsed.data.displayName;
+        if (parsed.data.status && req.isPlatformAdmin) userUpdates['isActive'] = parsed.data.status === 'active';
+        if (parsed.data.newPassword) userUpdates['passwordHash'] = hashPassword(parsed.data.newPassword);
+      } else if (parsed.data.newPassword) {
+        res.status(403).json({
+          error: 'This user belongs to multiple workspaces. Only the user or a Platform Admin can reset their global password.',
+        });
+        return;
+      }
       if (Object.keys(userUpdates).length > 0) {
         await db.update(users).set(userUpdates).where(eq(users.id, member.userId));
+        if (userUpdates['passwordHash']) {
+          await db.update(userSessions).set({ revokedAt: new Date() }).where(eq(userSessions.userId, member.userId));
+        }
       }
     } else if (parsed.data.newPassword) {
       const [createdUser] = await db
@@ -2787,14 +3316,26 @@ export function createApiRouter(): Router {
       res.status(404).json({ error: 'Item not found' });
       return;
     }
+    let validWarehouseId: number | null = item.warehouseId ?? null;
+    if (parsed.data.warehouseId) {
+      const [wh] = await db
+        .select({ id: warehouses.id })
+        .from(warehouses)
+        .where(and(eq(warehouses.id, parsed.data.warehouseId), eq(warehouses.orgId, req.orgId!)));
+      if (!wh) {
+        res.status(404).json({ error: 'Warehouse not found in this workspace' });
+        return;
+      }
+      validWarehouseId = wh.id;
+    }
     const newQty = Math.max(0, item.stockQty + parsed.data.qtyDelta);
-    const [updated] = await db.update(items).set({ stockQty: newQty }).where(eq(items.id, item.id)).returning();
+    const [updated] = await db.update(items).set({ stockQty: newQty }).where(and(eq(items.id, item.id), eq(items.orgId, req.orgId!))).returning();
     const [movement] = await db
       .insert(stockMovements)
       .values({
         orgId: req.orgId!,
         itemId: item.id,
-        warehouseId: parsed.data.warehouseId ?? item.warehouseId ?? null,
+        warehouseId: validWarehouseId,
         qtyDelta: parsed.data.qtyDelta,
         reason: parsed.data.reason,
         referenceType: 'adjustment',
@@ -3020,10 +3561,10 @@ export function createApiRouter(): Router {
         // Deduct inventory stock for tracked goods
         for (const line of calc.items) {
           if (line.itemId) {
-            const [it] = await db.select().from(items).where(eq(items.id, line.itemId));
+            const [it] = await db.select().from(items).where(and(eq(items.id, line.itemId), eq(items.orgId, orgId)));
             if (it && it.trackInventory) {
               const newQty = Math.max(0, it.stockQty - line.quantity);
-              await db.update(items).set({ stockQty: newQty }).where(eq(items.id, it.id));
+              await db.update(items).set({ stockQty: newQty }).where(and(eq(items.id, it.id), eq(items.orgId, orgId)));
               await db.insert(stockMovements).values({
                 orgId,
                 itemId: it.id,
@@ -3074,6 +3615,14 @@ export function createApiRouter(): Router {
       return;
     }
     const data = parsed.data;
+    const [partyRecord] = await db
+      .select({ id: parties.id })
+      .from(parties)
+      .where(and(eq(parties.id, data.partyId), eq(parties.orgId, req.orgId!)));
+    if (!partyRecord) {
+      res.status(404).json({ error: 'Selected customer/party not found in this organization' });
+      return;
+    }
     const [org] = await db.select().from(organizations).where(eq(organizations.id, req.orgId!));
     const calc = calculateInvoiceTotals({
       supplierStateCode: org?.stateCode ?? '29',
@@ -3132,7 +3681,7 @@ export function createApiRouter(): Router {
         isFinalized: data.finalize,
         updatedAt: new Date(),
       })
-      .where(eq(invoices.id, id))
+      .where(and(eq(invoices.id, id), eq(invoices.orgId, req.orgId!)))
       .returning();
 
     await db.delete(invoiceItems).where(eq(invoiceItems.invoiceId, id));
@@ -3203,6 +3752,10 @@ export function createApiRouter(): Router {
       return;
     }
     const orgId = req.orgId!;
+    if (parsed.data.action === 'void' && !['Accountant', 'Admin'].includes(req.orgRole || '')) {
+      res.status(403).json({ error: 'Forbidden: Bulk void requires Accountant role or higher.' });
+      return;
+    }
     const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
     const targetInvoices = await db
       .select()
@@ -3212,13 +3765,15 @@ export function createApiRouter(): Router {
     let affected = 0;
     for (const inv of targetInvoices) {
       if (parsed.data.action === 'mark_sent' && inv.status === 'draft') {
-        await db.update(invoices).set({ status: 'sent', isFinalized: true }).where(eq(invoices.id, inv.id));
+        await db.update(invoices).set({ status: 'sent', isFinalized: true }).where(and(eq(invoices.id, inv.id), eq(invoices.orgId, orgId)));
         affected++;
       } else if (parsed.data.action === 'void') {
-        await db.update(invoices).set({ status: 'void', balanceDue: 0 }).where(eq(invoices.id, inv.id));
+        await db.update(invoices).set({ status: 'void', balanceDue: 0, updatedAt: new Date() }).where(and(eq(invoices.id, inv.id), eq(invoices.orgId, orgId)));
+        await db.update(emailJobs).set({ status: 'cancelled', updatedAt: new Date() }).where(and(eq(emailJobs.invoiceId, inv.id), eq(emailJobs.orgId, orgId), eq(emailJobs.status, 'pending')));
+        await logAudit(req, orgId, 'INVOICE_VOIDED', 'invoice', inv.id, { invoiceNumber: inv.invoiceNumber, bulk: true });
         affected++;
       } else if (parsed.data.action === 'send_reminders' && inv.balanceDue > 0) {
-        const [party] = await db.select().from(parties).where(eq(parties.id, inv.partyId));
+        const [party] = await db.select().from(parties).where(and(eq(parties.id, inv.partyId), eq(parties.orgId, orgId)));
         if (party?.email) {
           await dispatchEmail({
             orgId,
@@ -3562,35 +4117,214 @@ export function createApiRouter(): Router {
   });
 
   // ---------------- RECURRING INVOICES ----------------
+  const recurringFrequencySchema = z.enum([
+    'daily',
+    'weekly',
+    'biweekly',
+    'monthly',
+    'quarterly',
+    'half_yearly',
+    'yearly',
+    'custom',
+  ]);
+  const recurringDispatchModeSchema = z.enum([
+    'draft_only',
+    'finalize_only',
+    'finalize_and_email',
+  ]);
+  const recurringProfileSchema = z.object({
+    partyId: z.number().int().positive(),
+    profileName: z.string().trim().min(2).max(120),
+    frequency: recurringFrequencySchema.default('monthly'),
+    intervalCount: z.number().int().min(1).max(365).default(1),
+    nextRunDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD format'),
+    endDate: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .nullable()
+      .optional(),
+    maxRuns: z.number().int().min(1).max(1000).nullable().optional(),
+    autoSend: z.boolean().optional(),
+    dispatchMode: recurringDispatchModeSchema.optional(),
+    paymentTermsDays: z.number().int().min(0).max(180).default(15),
+    autoScheduleReminders: z.boolean().default(true),
+    ccEmails: z.string().max(400).default(''),
+    bccEmails: z.string().max(400).default(''),
+    subjectTemplate: z.string().max(200).default(DEFAULT_SUBJECT_TEMPLATE),
+    seriesPrefix: z.string().max(12).default('VF'),
+    notes: z.string().max(1000).default(''),
+    terms: z.string().max(1000).default(''),
+    currency: z.string().min(3).max(6).default('INR'),
+    pricingMode: z.enum(['exclusive', 'inclusive']).default('exclusive'),
+    items: z.array(invoiceLineSchema).min(1),
+  });
+
+  function buildRecurringPayloadFromInput(
+    d: z.infer<typeof recurringProfileSchema>,
+    existingRunCount = 0,
+    existingMeta: Record<string, unknown> = {},
+  ) {
+    const dispatchMode =
+      d.dispatchMode ?? (d.autoSend === false ? 'draft_only' : 'finalize_and_email');
+    return {
+      dispatchMode,
+      intervalDays: computeDerivedIntervalDays(d.frequency, d.intervalCount),
+      autoSend: dispatchMode === 'finalize_and_email',
+      templatePayload: {
+        items: d.items,
+        schedule: {
+          frequency: d.frequency,
+          intervalCount: d.intervalCount,
+          endDate: d.endDate ?? null,
+          maxRuns: d.maxRuns ?? null,
+          runCount: existingRunCount,
+        },
+        dispatch: {
+          mode: dispatchMode,
+          paymentTermsDays: d.paymentTermsDays,
+          autoScheduleReminders: d.autoScheduleReminders,
+          ccEmails: cleanEmailList(d.ccEmails),
+          bccEmails: cleanEmailList(d.bccEmails),
+          subjectTemplate: d.subjectTemplate.trim() || DEFAULT_SUBJECT_TEMPLATE,
+          seriesPrefix: sanitizeSeriesPrefix(d.seriesPrefix),
+          notes: d.notes,
+          terms: d.terms,
+          currency: d.currency.toUpperCase(),
+          pricingMode: d.pricingMode,
+        },
+        meta: existingMeta,
+      },
+    };
+  }
+
   router.post('/recurring', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
-    const schema = z.object({
-      partyId: z.number().int(),
-      profileName: z.string().min(2),
-      frequency: z.enum(['weekly', 'monthly', 'quarterly', 'yearly']),
-      nextRunDate: z.string(),
-      autoSend: z.boolean().default(true),
-      items: z.array(invoiceLineSchema).min(1),
-    });
-    const parsed = schema.safeParse(req.body);
+    const parsed = recurringProfileSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid recurring profile' });
+      res.status(400).json({ error: 'Invalid recurring profile', issues: parsed.error.flatten() });
       return;
     }
-    const intervalMap = { weekly: 7, monthly: 30, quarterly: 90, yearly: 365 };
+    const d = parsed.data;
+    if (!isValidEmailList(d.ccEmails) || !isValidEmailList(d.bccEmails)) {
+      res.status(400).json({ error: 'Enter valid comma-separated CC/BCC email addresses' });
+      return;
+    }
+    if (d.endDate && d.endDate < d.nextRunDate) {
+      res.status(400).json({ error: 'End date must be on or after the next run date' });
+      return;
+    }
+    const [party] = await db
+      .select({ id: parties.id })
+      .from(parties)
+      .where(and(eq(parties.id, d.partyId), eq(parties.orgId, req.orgId!)));
+    if (!party) {
+      res.status(404).json({ error: 'Selected customer was not found in this workspace' });
+      return;
+    }
+    const built = buildRecurringPayloadFromInput(d, 0, {});
     const [row] = await db
       .insert(recurringRules)
       .values({
         orgId: req.orgId!,
-        partyId: parsed.data.partyId,
-        profileName: parsed.data.profileName,
-        frequency: parsed.data.frequency,
-        intervalDays: intervalMap[parsed.data.frequency],
-        nextRunDate: parsed.data.nextRunDate,
-        autoSend: parsed.data.autoSend,
-        templatePayload: { items: parsed.data.items },
+        partyId: d.partyId,
+        profileName: d.profileName,
+        frequency: d.frequency,
+        intervalDays: built.intervalDays,
+        nextRunDate: d.nextRunDate,
+        autoSend: built.autoSend,
+        status: 'active',
+        templatePayload: built.templatePayload,
       })
       .returning();
+    await logAudit(req, req.orgId!, 'RECURRING_PROFILE_CREATED', 'recurring_rule', row.id, {
+      profileName: row.profileName,
+      frequency: row.frequency,
+      intervalCount: d.intervalCount,
+      dispatchMode: built.dispatchMode,
+    });
     res.status(201).json(row);
+  });
+
+  router.put('/recurring/:id', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid recurring profile ID' });
+      return;
+    }
+    const [existing] = await db
+      .select()
+      .from(recurringRules)
+      .where(and(eq(recurringRules.id, id), eq(recurringRules.orgId, req.orgId!)));
+    if (!existing) {
+      res.status(404).json({ error: 'Recurring profile not found' });
+      return;
+    }
+    const parsed = recurringProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid recurring profile', issues: parsed.error.flatten() });
+      return;
+    }
+    const d = parsed.data;
+    if (!isValidEmailList(d.ccEmails) || !isValidEmailList(d.bccEmails)) {
+      res.status(400).json({ error: 'Enter valid comma-separated CC/BCC email addresses' });
+      return;
+    }
+    if (d.endDate && d.endDate < d.nextRunDate) {
+      res.status(400).json({ error: 'End date must be on or after the next run date' });
+      return;
+    }
+    const [party] = await db
+      .select({ id: parties.id })
+      .from(parties)
+      .where(and(eq(parties.id, d.partyId), eq(parties.orgId, req.orgId!)));
+    if (!party) {
+      res.status(404).json({ error: 'Selected customer was not found in this workspace' });
+      return;
+    }
+    const prevParsed = parseRecurringTemplatePayload(existing);
+    const built = buildRecurringPayloadFromInput(d, prevParsed.schedule.runCount, {
+      ...prevParsed.meta,
+      completedReason: '',
+    });
+    const [updated] = await db
+      .update(recurringRules)
+      .set({
+        partyId: d.partyId,
+        profileName: d.profileName,
+        frequency: d.frequency,
+        intervalDays: built.intervalDays,
+        nextRunDate: d.nextRunDate,
+        autoSend: built.autoSend,
+        templatePayload: built.templatePayload,
+      })
+      .where(and(eq(recurringRules.id, id), eq(recurringRules.orgId, req.orgId!)))
+      .returning();
+    await logAudit(req, req.orgId!, 'RECURRING_PROFILE_UPDATED', 'recurring_rule', id, {
+      profileName: updated.profileName,
+      frequency: updated.frequency,
+      intervalCount: d.intervalCount,
+      dispatchMode: built.dispatchMode,
+    });
+    res.json(updated);
+  });
+
+  router.delete('/recurring/:id', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid recurring profile ID' });
+      return;
+    }
+    const [deleted] = await db
+      .delete(recurringRules)
+      .where(and(eq(recurringRules.id, id), eq(recurringRules.orgId, req.orgId!)))
+      .returning({ id: recurringRules.id, profileName: recurringRules.profileName });
+    if (!deleted) {
+      res.status(404).json({ error: 'Recurring profile not found' });
+      return;
+    }
+    await logAudit(req, req.orgId!, 'RECURRING_PROFILE_DELETED', 'recurring_rule', id, {
+      profileName: deleted.profileName,
+    });
+    res.json({ ok: true, id: deleted.id });
   });
 
   router.post('/recurring/:id/toggle', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
@@ -3601,88 +4335,58 @@ export function createApiRouter(): Router {
       return;
     }
     const nextStatus = rule.status === 'active' ? 'paused' : 'active';
-    const [updated] = await db.update(recurringRules).set({ status: nextStatus }).where(eq(recurringRules.id, id)).returning();
+    const prevParsed = parseRecurringTemplatePayload(rule);
+    const updatedPayload =
+      nextStatus === 'active' && prevParsed.meta.completedReason
+        ? {
+            items: prevParsed.items,
+            schedule: prevParsed.schedule,
+            dispatch: prevParsed.dispatch,
+            meta: { ...prevParsed.meta, completedReason: '' },
+          }
+        : rule.templatePayload;
+    const [updated] = await db
+      .update(recurringRules)
+      .set({ status: nextStatus, templatePayload: updatedPayload })
+      .where(and(eq(recurringRules.id, id), eq(recurringRules.orgId, req.orgId!)))
+      .returning();
     res.json(updated);
+  });
+
+  router.post('/recurring/process-due', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
+    const out = await runDueRecurringInvoices(req.orgId!);
+    res.json(out);
   });
 
   router.post('/recurring/:id/run-now', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
     const id = Number(req.params['id']);
-    const [rule] = await db.select().from(recurringRules).where(and(eq(recurringRules.id, id), eq(recurringRules.orgId, req.orgId!)));
-    const [org] = await db.select().from(organizations).where(eq(organizations.id, req.orgId!));
-    if (!rule || !org) {
-      res.status(404).json({ error: 'Recurring profile not found' });
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid recurring profile ID' });
       return;
     }
-    const [party] = await db.select().from(parties).where(eq(parties.id, rule.partyId));
-    const itemsList = (rule.templatePayload['items'] as z.infer<typeof invoiceLineSchema>[]) ?? [];
-    const calc = calculateInvoiceTotals({
-      supplierStateCode: org.stateCode,
-      placeOfSupplyCode: party?.stateCode ?? org.stateCode,
-      items: itemsList,
-    });
-    const today = new Date().toISOString().slice(0, 10);
-    const fy = getIndianFinancialYear(today);
-    const invoiceNumber = await allocateSeriesNumber(org.id, 'invoice', 'SP', fy);
-    const [inv] = await db
-      .insert(invoices)
-      .values({
-        orgId: org.id,
-        partyId: rule.partyId,
-        invoiceNumber,
-        seriesPrefix: 'SP',
-        financialYear: fy,
-        status: 'sent',
-        issueDate: today,
-        dueDate: new Date(Date.now() + 15 * 86400_000).toISOString().slice(0, 10),
-        placeOfSupplyCode: party?.stateCode ?? org.stateCode,
-        taxableSubtotal: calc.taxableSubtotal,
-        cgstTotal: calc.cgstTotal,
-        sgstTotal: calc.sgstTotal,
-        utgstTotal: calc.utgstTotal,
-        igstTotal: calc.igstTotal,
-        totalTax: calc.totalTax,
-        grandTotal: calc.grandTotal,
-        balanceDue: calc.grandTotal,
-        isFinalized: true,
-        notes: `Auto-generated from ${rule.profileName}`,
-        createdBy: 'scheduler',
-      })
-      .returning();
-
-    await db.insert(invoiceItems).values(
-      calc.items.map((item) => ({
-        invoiceId: inv.id,
-        itemId: item.itemId ?? null,
-        name: item.name,
-        hsnSac: item.hsnSac,
-        quantity: item.quantity,
-        unit: item.unit ?? 'PCS',
-        unitPrice: item.unitPrice,
-        gstRate: item.effectiveGstRate,
-        taxableValue: item.taxableValue,
-        cgstAmount: item.cgstAmount,
-        sgstAmount: item.sgstAmount,
-        utgstAmount: item.utgstAmount,
-        igstAmount: item.igstAmount,
-        totalTax: item.totalTax,
-        lineTotal: item.lineTotal,
-      })),
-    );
-    const nextDate = new Date(Date.now() + rule.intervalDays * 86400_000).toISOString().slice(0, 10);
-    await db.update(recurringRules).set({ lastRunAt: new Date(), nextRunDate: nextDate }).where(eq(recurringRules.id, id));
-    if (rule.autoSend && party?.email) {
-      await dispatchEmail({
-        orgId: org.id,
-        invoiceId: inv.id,
-        partyId: party.id,
-        recipientEmail: party.email,
-        subject: `Auto-Generated Invoice ${inv.invoiceNumber} from ${org.name}`,
-        bodyHtml: `<p>Dear ${escapeHtml(party.companyName || party.name)},</p><p>Your scheduled invoice <strong>${escapeHtml(inv.invoiceNumber)}</strong> for <strong>${escapeHtml(formatINR(inv.grandTotal))}</strong> is attached.</p>`,
-        templateEvent: 'recurring_generated',
-        senderName: org.name,
+    try {
+      const result = await generateInvoiceFromRecurringRule(id, {
+        orgId: req.orgId!,
+        triggeredBy: 'manual',
+        actorEmail: req.user?.email || 'manual',
+        actorRole: req.orgRole || 'Sales',
       });
+      if (!result) {
+        res.status(404).json({ error: 'Recurring profile not found' });
+        return;
+      }
+      res.json({
+        ...result.invoice,
+        _meta: {
+          nextRunDate: result.nextRunDate,
+          nextStatus: result.nextStatus,
+          emailDispatched: result.emailDispatched,
+          remindersScheduled: result.remindersScheduled,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate recurring invoice' });
     }
-    res.json(inv);
   });
 
   // ---------------- PAYMENTS, PAYMENT LINKS & CREDIT/DEBIT NOTES ----------------
@@ -3705,27 +4409,34 @@ export function createApiRouter(): Router {
     }
     const orgId = req.orgId!;
     const data = parsed.data;
+    const [verifiedParty] = await db.select({ id: parties.id, email: parties.email, companyName: parties.companyName, name: parties.name }).from(parties).where(and(eq(parties.id, data.partyId), eq(parties.orgId, orgId)));
+    if (!verifiedParty) {
+      res.status(404).json({ error: 'Selected customer/party not found in this organization' });
+      return;
+    }
     let excessAmount = 0;
 
     if (data.invoiceId) {
       const [inv] = await db.select().from(invoices).where(and(eq(invoices.id, data.invoiceId), eq(invoices.orgId, orgId)));
-      if (inv) {
-        const applied = data.amount + data.tdsDeducted;
-        excessAmount = Math.max(0, Math.round((applied - inv.balanceDue) * 100) / 100);
-        const newPaid = Math.round((inv.amountPaid + applied) * 100) / 100;
-        const newBalance = Math.max(0, Math.round((inv.grandTotal - newPaid) * 100) / 100);
-        const newStatus = newBalance <= 0.01 ? 'paid' : 'partial';
-        await db
-          .update(invoices)
-          .set({ amountPaid: newPaid, balanceDue: newBalance, status: newStatus, updatedAt: new Date() })
-          .where(eq(invoices.id, inv.id));
+      if (!inv) {
+        res.status(404).json({ error: 'Selected invoice not found in this organization' });
+        return;
+      }
+      const applied = data.amount + data.tdsDeducted;
+      excessAmount = Math.max(0, Math.round((applied - inv.balanceDue) * 100) / 100);
+      const newPaid = Math.round((inv.amountPaid + applied) * 100) / 100;
+      const newBalance = Math.max(0, Math.round((inv.grandTotal - newPaid) * 100) / 100);
+      const newStatus = newBalance <= 0.01 ? 'paid' : 'partial';
+      await db
+        .update(invoices)
+        .set({ amountPaid: newPaid, balanceDue: newBalance, status: newStatus, updatedAt: new Date() })
+        .where(and(eq(invoices.id, inv.id), eq(invoices.orgId, orgId)));
 
-        if (newStatus === 'paid') {
-          await db
-            .update(emailJobs)
-            .set({ status: 'cancelled', updatedAt: new Date() })
-            .where(and(eq(emailJobs.invoiceId, inv.id), eq(emailJobs.status, 'pending')));
-        }
+      if (newStatus === 'paid') {
+        await db
+          .update(emailJobs)
+          .set({ status: 'cancelled', updatedAt: new Date() })
+          .where(and(eq(emailJobs.invoiceId, inv.id), eq(emailJobs.orgId, orgId), eq(emailJobs.status, 'pending')));
       }
     } else {
       excessAmount = data.amount;
@@ -3791,16 +4502,16 @@ export function createApiRouter(): Router {
   router.post('/payment-links', requireAuth, requireOrgAccess('Sales'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       invoiceId: z.number().int(),
-      provider: z.enum(['payu', 'zoho_payments', 'upi']).default('upi'),
+      provider: z.enum(['payu', 'zoho_payments', 'payglocal', 'upi']).default('upi'),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid payment link request' });
       return;
     }
-    if ((parsed.data.provider === 'payu' || parsed.data.provider === 'zoho_payments') && !req.isPlatformAdmin) {
+    if (isInstantGatewayMode(parsed.data.provider) && !req.isPlatformAdmin) {
       res.status(403).json({
-        error: 'PayU and Zoho Payments are reserved for Platform Admin billing. Create a Direct UPI link instead.',
+        error: 'Online payment gateways are reserved for Platform Admin billing. Create a Direct UPI link instead.',
       });
       return;
     }
@@ -3822,15 +4533,15 @@ export function createApiRouter(): Router {
     res.status(201).json(link);
   });
 
-  // Easy PayU & Zoho Payments SDK Checkout Initiation + Verification (Platform Admin ONLY)
+  // Instant Payment Gateway SDK Checkout Initiation + Verification (Platform Admin ONLY)
   router.post('/payments/sdk/initiate', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       invoiceId: z.number().int(),
-      provider: z.enum(['payu', 'zoho_payments']),
+      provider: z.enum(['payu', 'zoho_payments', 'payglocal']),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Select PayU or Zoho Payments SDK' });
+      res.status(400).json({ error: 'Select PayU, Zoho Payments, or PayGlocal SDK' });
       return;
     }
     const orgId = req.orgId!;
@@ -3841,44 +4552,28 @@ export function createApiRouter(): Router {
     }
     const amount = inv.balanceDue > 0 ? inv.balanceDue : inv.grandTotal;
     const [party] = await db.select().from(parties).where(eq(parties.id, inv.partyId));
-    const integrations = await getResolvedOrgIntegrations(orgId);
     const baseUrl =
       process.env['APP_URL'] && process.env['APP_URL'] !== 'MY_APP_URL'
         ? process.env['APP_URL'].replace(/\/$/, '')
         : `${req.protocol}://${req.get('host')}`;
 
-    if (parsed.data.provider === 'payu') {
-      const txnid = `VF${inv.id}_${Date.now().toString(36).toUpperCase()}`;
-      const session = buildPayuCheckoutSession({
-        integrations,
-        txnid,
-        amount,
-        productinfo: `Invoice ${inv.invoiceNumber}`,
-        firstname: (party?.name || 'Customer').split(' ')[0] || 'Customer',
-        email: party?.email || 'customer@business.in',
-        phone: party?.phone || '9999999999',
-        callbackBaseUrl: baseUrl,
-      });
-      res.json({ invoiceNumber: inv.invoiceNumber, ...session });
-      return;
-    }
-
-    const session = await buildZohoPaymentSession({
-      integrations,
-      invoiceNumber: inv.invoiceNumber,
+    const session = await createGatewayCheckoutSession({
+      provider: parsed.data.provider,
+      orgId,
+      invoice: inv,
       amount,
-      currency: inv.currency,
-      customerName: party?.companyName || party?.name || 'Customer',
-      customerEmail: party?.email || 'customer@business.in',
+      party,
+      txPrefix: 'VF',
+      baseUrl,
       description: `Payment for GST Invoice ${inv.invoiceNumber}`,
     });
-    res.json({ invoiceNumber: inv.invoiceNumber, ...session });
+    res.json(session);
   });
 
   router.post('/payments/sdk/verify', requireAuth, requirePlatformAdmin, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       invoiceId: z.number().int(),
-      provider: z.enum(['payu', 'zoho_payments']),
+      provider: z.enum(['payu', 'zoho_payments', 'payglocal']),
       gatewayRef: z.string().min(2),
       amount: z.number().positive().optional(),
     });
@@ -3953,6 +4648,24 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid credit/debit note' });
       return;
     }
+    const [partyOk] = await db
+      .select({ id: parties.id })
+      .from(parties)
+      .where(and(eq(parties.id, parsed.data.partyId), eq(parties.orgId, req.orgId!)));
+    if (!partyOk) {
+      res.status(404).json({ error: 'Selected customer/party not found in this organization' });
+      return;
+    }
+    if (parsed.data.invoiceId) {
+      const [invOk] = await db
+        .select({ id: invoices.id })
+        .from(invoices)
+        .where(and(eq(invoices.id, parsed.data.invoiceId), eq(invoices.orgId, req.orgId!)));
+      if (!invOk) {
+        res.status(404).json({ error: 'Selected invoice not found in this organization' });
+        return;
+      }
+    }
     const [org] = await db.select().from(organizations).where(eq(organizations.id, req.orgId!));
     const calc = calculateInvoiceTotals({
       supplierStateCode: org?.stateCode ?? '29',
@@ -3982,13 +4695,16 @@ export function createApiRouter(): Router {
       .returning();
 
     if (parsed.data.kind === 'credit_note' && parsed.data.invoiceId && parsed.data.settlementType === 'adjust') {
-      const [inv] = await db.select().from(invoices).where(eq(invoices.id, parsed.data.invoiceId));
+      const [inv] = await db
+        .select()
+        .from(invoices)
+        .where(and(eq(invoices.id, parsed.data.invoiceId), eq(invoices.orgId, req.orgId!)));
       if (inv) {
         const newBal = Math.max(0, Math.round((inv.balanceDue - calc.grandTotal) * 100) / 100);
         await db
           .update(invoices)
           .set({ balanceDue: newBal, status: newBal <= 0.01 ? 'paid' : inv.status })
-          .where(eq(invoices.id, inv.id));
+          .where(and(eq(invoices.id, inv.id), eq(invoices.orgId, req.orgId!)));
       }
     }
     await logAudit(req, req.orgId!, 'NOTE_CREATED', parsed.data.kind, note.id, { noteNumber, total: calc.grandTotal });
@@ -4140,7 +4856,8 @@ export function createApiRouter(): Router {
 
     const synced: Array<{ localId: string; invoiceNumber: string; invoiceId: number }> = [];
     for (const sale of parsed.data.sales) {
-      const targetPartyId = sale.partyId ?? walkIn?.id;
+      const validSaleParty = sale.partyId ? partyList.find((p) => p.id === sale.partyId)?.id : undefined;
+      const targetPartyId = validSaleParty ?? walkIn?.id;
       if (!targetPartyId || !org) continue;
       const calc = calculateInvoiceTotals({
         supplierStateCode: org.stateCode,
@@ -4305,6 +5022,31 @@ export function createApiRouter(): Router {
       res.status(400).json({ error: 'Invalid share link options' });
       return;
     }
+    if (parsed.data.docType === 'invoice') {
+      const [doc] = await db.select({ id: invoices.id }).from(invoices).where(and(eq(invoices.id, parsed.data.docId), eq(invoices.orgId, req.orgId!)));
+      if (!doc) {
+        res.status(404).json({ error: 'Invoice not found in this organization' });
+        return;
+      }
+    } else if (parsed.data.docType === 'quote') {
+      const [doc] = await db.select({ id: quotes.id }).from(quotes).where(and(eq(quotes.id, parsed.data.docId), eq(quotes.orgId, req.orgId!)));
+      if (!doc) {
+        res.status(404).json({ error: 'Quote not found in this organization' });
+        return;
+      }
+    } else if (parsed.data.docType === 'credit_note') {
+      const [doc] = await db.select({ id: creditDebitNotes.id }).from(creditDebitNotes).where(and(eq(creditDebitNotes.id, parsed.data.docId), eq(creditDebitNotes.orgId, req.orgId!)));
+      if (!doc) {
+        res.status(404).json({ error: 'Credit note not found in this organization' });
+        return;
+      }
+    } else if (parsed.data.docType === 'receipt') {
+      const [doc] = await db.select({ id: payments.id }).from(payments).where(and(eq(payments.id, parsed.data.docId), eq(payments.orgId, req.orgId!)));
+      if (!doc) {
+        res.status(404).json({ error: 'Receipt not found in this organization' });
+        return;
+      }
+    }
     const token = `sh-${crypto.randomBytes(12).toString('hex')}`;
     const expiresAt = parsed.data.expiresDays ? new Date(Date.now() + parsed.data.expiresDays * 86400_000) : null;
     const passcodeHash = parsed.data.passcode ? hashPasscode(parsed.data.passcode) : '';
@@ -4360,16 +5102,28 @@ export function createApiRouter(): Router {
 
   router.put('/email-templates/:id', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
     const id = Number(req.params['id']);
-    const body = req.body as Record<string, unknown>;
+    const schema = z.object({
+      subject: z.string().min(1).max(250).optional(),
+      bodyHtml: z.string().min(1).max(20_000).optional(),
+      senderName: z.string().max(120).optional(),
+      replyTo: z.string().email().or(z.literal('')).optional(),
+      cc: z.string().max(500).optional(),
+      bcc: z.string().max(500).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid email template' });
+      return;
+    }
     const [updated] = await db
       .update(emailTemplates)
       .set({
-        subject: typeof body['subject'] === 'string' ? body['subject'] : undefined,
-        bodyHtml: typeof body['bodyHtml'] === 'string' ? body['bodyHtml'] : undefined,
-        senderName: typeof body['senderName'] === 'string' ? body['senderName'] : undefined,
-        replyTo: typeof body['replyTo'] === 'string' ? body['replyTo'] : undefined,
-        cc: typeof body['cc'] === 'string' ? body['cc'] : undefined,
-        bcc: typeof body['bcc'] === 'string' ? body['bcc'] : undefined,
+        subject: parsed.data.subject,
+        bodyHtml: parsed.data.bodyHtml,
+        senderName: parsed.data.senderName,
+        replyTo: parsed.data.replyTo,
+        cc: parsed.data.cc,
+        bcc: parsed.data.bcc,
         updatedAt: new Date(),
       })
       .where(and(eq(emailTemplates.id, id), eq(emailTemplates.orgId, req.orgId!)))
@@ -4384,6 +5138,52 @@ export function createApiRouter(): Router {
   router.post('/scheduler/run', requireAuth, requireOrgAccess('Staff'), async (req: AuthRequest, res: Response) => {
     const result = await processEmailJobQueue(req.orgId!);
     res.json(result);
+  });
+
+  router.post('/reminders/resync', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
+    const orgId = req.orgId!;
+    const orgInvoices = await db.select().from(invoices).where(eq(invoices.orgId, orgId));
+    let scheduledJobs = 0;
+    let cancelledJobs = 0;
+    let syncedInvoices = 0;
+
+    for (const inv of orgInvoices) {
+      if (inv.status === 'draft') continue;
+      const result = await scheduleInvoiceReminders(orgId, inv.id);
+      scheduledJobs += result.scheduled;
+      cancelledJobs += result.cancelled;
+      if (result.scheduled > 0 || result.cancelled > 0) syncedInvoices++;
+    }
+
+    await db.insert(auditLogs).values({
+      orgId,
+      actorEmail: req.user?.email || 'admin',
+      actorRole: req.orgRole || 'Admin',
+      action: 'REMINDERS_RESYNCED',
+      entityType: 'organization',
+      entityId: String(orgId),
+      details: { syncedInvoices, scheduledJobs, cancelledJobs },
+    });
+
+    res.json({ syncedInvoices, scheduledJobs, cancelledJobs });
+  });
+
+  router.post('/reminders/jobs/:jobId/cancel', requireAuth, requireOrgAccess('Staff'), async (req: AuthRequest, res: Response) => {
+    const jobId = Number(req.params['jobId']);
+    if (!Number.isFinite(jobId) || jobId <= 0) {
+      res.status(400).json({ error: 'Invalid job ID' });
+      return;
+    }
+    const [updated] = await db
+      .update(emailJobs)
+      .set({ status: 'cancelled', updatedAt: new Date() })
+      .where(and(eq(emailJobs.id, jobId), eq(emailJobs.orgId, req.orgId!), eq(emailJobs.status, 'pending')))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Pending reminder job not found' });
+      return;
+    }
+    res.json({ ok: true, job: updated });
   });
 
   router.post('/email/daily-summary', requireAuth, requireOrgAccess('Admin'), async (req: AuthRequest, res: Response) => {
@@ -5180,14 +5980,64 @@ export function createApiRouter(): Router {
       .where(eq(shareLinks.id, link.id));
 
     const [org] = await db.select().from(organizations).where(eq(organizations.id, link.orgId));
+    const [allowGatewayPayments, publicEnt] = org
+      ? await Promise.all([
+          isOrgOwnedByPlatformAdmin(org.id),
+          getEffectiveEntitlements(org.id).catch(() => null),
+        ])
+      : [false, null];
+    if (publicEnt && publicEnt.features['share_links'] && !publicEnt.features['share_links'].enabled) {
+      res.status(403).json({
+        error:
+          publicEnt.features['share_links'].source === 'global_disabled'
+            ? 'Public share links are temporarily disabled by the platform administrator.'
+            : 'Public share links are not enabled on this business plan.',
+      });
+      return;
+    }
+    const publicShowBranding = publicEnt
+      ? shouldShowPlatformBranding(
+          publicEnt.subscription.planSlug,
+          publicEnt.features['custom_branding']?.enabled,
+        )
+      : true;
+    const publicOrg = org
+      ? {
+          id: org.id,
+          name: org.name,
+          legalName: org.legalName,
+          slug: org.slug,
+          gstin: org.gstin,
+          stateCode: org.stateCode,
+          address: org.address,
+          city: org.city,
+          pincode: org.pincode,
+          phone: org.phone,
+          website: org.website,
+          logoUrl: org.logoUrl,
+          brandColor: org.brandColor,
+          upiVpa: org.upiVpa,
+          upiPayeeName: org.upiPayeeName,
+          bankDetails: org.bankDetails,
+          defaultNotes: org.defaultNotes,
+          defaultTerms: org.defaultTerms,
+          signatureName: org.signatureName,
+          invoiceTemplate: org.invoiceTemplate,
+          allowGatewayPayments,
+          showPlatformBranding: publicShowBranding,
+        }
+      : null;
     if (link.docType === 'invoice') {
-      const [inv] = await db.select().from(invoices).where(eq(invoices.id, link.docId));
+      const [inv] = await db
+        .select()
+        .from(invoices)
+        .where(and(eq(invoices.id, link.docId), eq(invoices.orgId, link.orgId)));
       if (!inv) {
         res.status(404).json({ error: 'Document not found' });
         return;
       }
       if (inv.status === 'sent') {
-        await db.update(invoices).set({ status: 'viewed', viewedAt: new Date() }).where(eq(invoices.id, inv.id));
+        await db.update(invoices).set({ status: 'viewed', viewedAt: new Date() }).where(and(eq(invoices.id, inv.id), eq(invoices.orgId, link.orgId)));
         await db.insert(notifications).values({
           orgId: inv.orgId,
           title: 'Invoice Viewed via Share Link',
@@ -5197,11 +6047,10 @@ export function createApiRouter(): Router {
         });
       }
       const lines = await db.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, inv.id));
-      const [party] = await db.select().from(parties).where(eq(parties.id, inv.partyId));
-      const allowGatewayPayments = org ? await isOrgOwnedByPlatformAdmin(org.id) : false;
+      const [party] = await db.select().from(parties).where(and(eq(parties.id, inv.partyId), eq(parties.orgId, link.orgId)));
       res.json({
         docType: 'invoice',
-        organization: org ? { ...org, allowGatewayPayments } : null,
+        organization: publicOrg,
         party,
         invoice: { ...inv, items: lines },
       });
@@ -5237,39 +6086,24 @@ export function createApiRouter(): Router {
       res.status(403).json({ error: 'This business collects payments via Bank Transfer and UPI QR only.' });
       return;
     }
-    const provider = req.body?.provider === 'zoho_payments' ? 'zoho_payments' : 'payu';
+    const provider = normalizeGatewayProvider(req.body?.provider);
     const [party] = await db.select().from(parties).where(eq(parties.id, inv.partyId));
-    const integrations = await getResolvedOrgIntegrations(inv.orgId);
     const baseUrl =
       process.env['APP_URL'] && process.env['APP_URL'] !== 'MY_APP_URL'
         ? process.env['APP_URL'].replace(/\/$/, '')
         : `${req.protocol}://${req.get('host')}`;
 
-    if (provider === 'payu') {
-      const session = buildPayuCheckoutSession({
-        integrations,
-        txnid: `SH${inv.id}_${Date.now().toString(36).toUpperCase()}`,
-        amount: inv.balanceDue,
-        productinfo: `Invoice ${inv.invoiceNumber}`,
-        firstname: (party?.name || 'Customer').split(' ')[0] || 'Customer',
-        email: party?.email || 'customer@business.in',
-        phone: party?.phone || '9999999999',
-        callbackBaseUrl: baseUrl,
-      });
-      res.json({ invoiceNumber: inv.invoiceNumber, ...session });
-      return;
-    }
-
-    const session = await buildZohoPaymentSession({
-      integrations,
-      invoiceNumber: inv.invoiceNumber,
+    const session = await createGatewayCheckoutSession({
+      provider,
+      orgId: inv.orgId,
+      invoice: inv,
       amount: inv.balanceDue,
-      currency: inv.currency,
-      customerName: party?.companyName || party?.name || 'Customer',
-      customerEmail: party?.email || 'customer@business.in',
+      party,
+      txPrefix: 'SH',
+      baseUrl,
       description: `Payment for GST Invoice ${inv.invoiceNumber}`,
     });
-    res.json({ invoiceNumber: inv.invoiceNumber, ...session });
+    res.json(session);
   });
 
   router.post('/public/share/:token/pay', async (req, res: Response) => {
@@ -5297,12 +6131,12 @@ export function createApiRouter(): Router {
     }
     const rawMode = String(req.body?.mode || 'upi');
     const allowGateway = await isOrgOwnedByPlatformAdmin(inv.orgId);
-    if ((rawMode === 'payu' || rawMode === 'zoho_payments') && !allowGateway) {
+    if (isInstantGatewayMode(rawMode) && !allowGateway) {
       res.status(403).json({ error: 'This business collects payments via Bank Transfer and UPI QR only.' });
       return;
     }
     const mode =
-      rawMode === 'zoho_payments' || rawMode === 'payu' || rawMode === 'bank_transfer' || rawMode === 'upi'
+      isInstantGatewayMode(rawMode) || rawMode === 'bank_transfer' || rawMode === 'upi'
         ? rawMode
         : 'upi';
     const payAmt = inv.balanceDue;
@@ -5449,7 +6283,7 @@ export function createApiRouter(): Router {
   });
 
   router.post('/client-portal/invoices/:invoiceId/sdk/initiate', requireClientAuth, async (req: ClientAuthRequest, res: Response) => {
-    const provider = req.body?.provider === 'zoho_payments' ? 'zoho_payments' : 'payu';
+    const provider = normalizeGatewayProvider(req.body?.provider);
     const baseUrl =
       process.env['APP_URL'] && process.env['APP_URL'] !== 'MY_APP_URL'
         ? process.env['APP_URL'].replace(/\/$/, '')
@@ -5532,7 +6366,7 @@ export function createApiRouter(): Router {
       res.status(gate.status).json({ error: gate.error, requiresPasscode: gate.requiresPasscode || undefined });
       return;
     }
-    const provider = req.body?.provider === 'zoho_payments' ? 'zoho_payments' : 'payu';
+    const provider = normalizeGatewayProvider(req.body?.provider);
     const baseUrl =
       process.env['APP_URL'] && process.env['APP_URL'] !== 'MY_APP_URL'
         ? process.env['APP_URL'].replace(/\/$/, '')
@@ -5713,74 +6547,373 @@ export function createApiRouter(): Router {
     res.json(updated);
   });
 
-  // PayU & Zoho Payments SDK Webhooks
-  router.post('/webhooks/payu', async (req, res: Response) => {
-    const body = req.body as Record<string, string>;
-    const txnid = String(body['txnid'] || '');
-    const status = String(body['status'] || '');
-    const invoiceMatch = txnid.match(/^(?:VF|SH)(\d+)_/);
-    const invoiceId = invoiceMatch ? Number(invoiceMatch[1]) : 0;
-    if (!invoiceId) {
-      res.status(400).json({ error: 'Missing invoice reference in PayU txnid' });
+  // PayU India Webhook (SURL/FURL) & Server-to-Server IPN Verification Handler
+  const handlePayuWebhookOrIpn = async (req: Request, res: Response) => {
+    const rawBodyObj =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawBodyText = (req as Request & { rawBody?: string }).rawBody;
+    const ipn = parsePayuIpnPayload(rawBodyObj, rawBodyText);
+
+    const recordFailedEvent = async (reason: string) => {
+      try {
+        await db
+          .insert(webhookEvents)
+          .values({
+            provider: 'payu',
+            eventId: `payu:failed:${ipn.txnid || 'unknown'}:${ipn.payloadHash.slice(0, 16)}`.slice(0, 180),
+            eventType: `payu.${reason}`,
+            status: 'failed',
+            payloadHash: ipn.payloadHash,
+          })
+          .onConflictDoNothing({ target: webhookEvents.eventId });
+      } catch {
+        // Non-blocking failure audit log
+      }
+    };
+
+    if (!ipn.txnid || !ipn.status || !ipn.amountStr || !Number.isFinite(ipn.amount) || ipn.amount <= 0) {
+      await recordFailedEvent('invalid_payload');
+      res.status(400).json({ error: 'Invalid PayU IPN payload: txnid, status, and positive amount are required.' });
       return;
     }
-    const [inv] = await db.select().from(invoices).where(eq(invoices.id, invoiceId));
+
+    if (!ipn.invoiceId) {
+      await recordFailedEvent('missing_invoice_ref');
+      res.status(400).json({ error: 'Missing invoice reference in PayU txnid or udf2.' });
+      return;
+    }
+
+    if (!ipn.receivedHash) {
+      await recordFailedEvent('missing_hash');
+      res.status(401).json({ error: 'Missing PayU response hash signature.' });
+      return;
+    }
+
+    const invoiceWhere =
+      ipn.orgId > 0
+        ? and(eq(invoices.id, ipn.invoiceId), eq(invoices.orgId, ipn.orgId))
+        : eq(invoices.id, ipn.invoiceId);
+    const [inv] = await db.select().from(invoices).where(invoiceWhere);
     if (!inv) {
+      await recordFailedEvent('invoice_not_found');
       res.status(404).json({ error: 'Invoice not found' });
       return;
     }
+
     const integrations = await getResolvedOrgIntegrations(inv.orgId);
-    const salt = integrations.payuMerchantSalt || 'PAYU_SBX_SALT';
+    const salt = integrations.payuMerchantSalt;
+    const merchantKey = integrations.payuMerchantKey;
+    if (!salt || !merchantKey) {
+      res.status(503).json({ error: 'PayU webhook verification is not configured for this workspace.' });
+      return;
+    }
+
     const valid = verifyPayuResponseHash({
-      key: String(body['key'] || integrations.payuMerchantKey || 'PAYU_SBX_KEY'),
-      txnid,
-      amount: String(body['amount'] || inv.balanceDue.toFixed(2)),
-      productinfo: String(body['productinfo'] || ''),
-      firstname: String(body['firstname'] || ''),
-      email: String(body['email'] || ''),
-      status,
+      key: ipn.key,
+      expectedKey: merchantKey,
+      txnid: ipn.txnid,
+      amount: ipn.amountStr,
+      productinfo: ipn.productinfo,
+      firstname: ipn.firstname,
+      email: ipn.email,
+      status: ipn.status,
       salt,
-      receivedHash: String(body['hash'] || ''),
+      receivedHash: ipn.receivedHash,
+      additionalCharges: ipn.additionalCharges || undefined,
+      udf1: ipn.udf1,
+      udf2: ipn.udf2,
+      udf3: ipn.udf3,
+      udf4: ipn.udf4,
+      udf5: ipn.udf5,
+      udf6: ipn.udf6,
+      udf7: ipn.udf7,
+      udf8: ipn.udf8,
+      udf9: ipn.udf9,
+      udf10: ipn.udf10,
     });
     if (!valid) {
-      res.status(401).json({ error: 'Invalid PayU response hash signature' });
+      await recordFailedEvent('invalid_signature');
+      res.status(401).json({ error: 'Invalid PayU response hash signature or merchant key.' });
       return;
     }
-    if (status === 'success' && inv.balanceDue > 0) {
-      await db.update(invoices).set({ amountPaid: inv.grandTotal, balanceDue: 0, status: 'paid' }).where(eq(invoices.id, inv.id));
-      await db.insert(payments).values({
-        orgId: inv.orgId,
-        partyId: inv.partyId,
-        invoiceId: inv.id,
-        paymentNumber: `PAYU-${String(Date.now()).slice(-5)}`,
-        paymentDate: new Date().toISOString().slice(0, 10),
-        amount: inv.balanceDue,
-        mode: 'payu',
-        reference: String(body['mihpayid'] || txnid),
+
+    const paymentRef = ipn.mihpayid || ipn.txnid;
+    const outcome = await db.transaction(async (tx) => {
+      // Idempotency claim — if identical processed/ignored event was already recorded, skip mutation
+      const [insertedEvent] = await tx
+        .insert(webhookEvents)
+        .values({
+          provider: 'payu',
+          eventId: ipn.eventId,
+          eventType: `payu.${ipn.statusCategory}`,
+          status: ipn.statusCategory === 'pending' || ipn.statusCategory === 'other' ? 'ignored' : 'processed',
+          payloadHash: ipn.payloadHash,
+        })
+        .onConflictDoNothing({ target: webhookEvents.eventId })
+        .returning();
+
+      if (!insertedEvent) {
+        return {
+          duplicate: true,
+          reconciled: false,
+          invoiceStatus: inv.status,
+          balanceDue: inv.balanceDue,
+          paymentNumber: null as string | null,
+        };
+      }
+
+      if (ipn.statusCategory === 'success') {
+        const [lockedInv] = await tx
+          .select()
+          .from(invoices)
+          .where(eq(invoices.id, inv.id))
+          .for('update');
+
+        if (!lockedInv) {
+          return {
+            duplicate: false,
+            reconciled: false,
+            invoiceStatus: inv.status,
+            balanceDue: inv.balanceDue,
+            paymentNumber: null as string | null,
+          };
+        }
+
+        // Extra duplicate safeguard when both SURL callback and IPN arrive with different event fields
+        const [existingPayment] = await tx
+          .select({ id: payments.id, paymentNumber: payments.paymentNumber })
+          .from(payments)
+          .where(
+            and(
+              eq(payments.orgId, lockedInv.orgId),
+              eq(payments.invoiceId, lockedInv.id),
+              eq(payments.mode, 'payu'),
+              or(eq(payments.reference, paymentRef), eq(payments.gatewayOrderId, ipn.txnid)),
+            ),
+          )
+          .limit(1);
+
+        if (existingPayment) {
+          return {
+            duplicate: true,
+            reconciled: false,
+            invoiceStatus: lockedInv.status,
+            balanceDue: lockedInv.balanceDue,
+            paymentNumber: existingPayment.paymentNumber,
+          };
+        }
+
+        const verifiedAmt = Math.round(ipn.amount * 100) / 100;
+        const newPaid = Math.round((lockedInv.amountPaid + verifiedAmt) * 100) / 100;
+        const newBalance = Math.max(0, Math.round((lockedInv.grandTotal - newPaid) * 100) / 100);
+        const excessAmount = Math.max(0, Math.round((newPaid - lockedInv.grandTotal) * 100) / 100);
+        const newStatus = newBalance <= 0.01 ? 'paid' : 'partial';
+
+        await tx
+          .update(invoices)
+          .set({
+            amountPaid: newPaid,
+            balanceDue: newBalance,
+            status: newStatus,
+            updatedAt: new Date(),
+          })
+          .where(eq(invoices.id, lockedInv.id));
+
+        if (newStatus === 'paid') {
+          await tx
+            .update(emailJobs)
+            .set({ status: 'cancelled', updatedAt: new Date() })
+            .where(and(eq(emailJobs.invoiceId, lockedInv.id), eq(emailJobs.status, 'pending')));
+          await tx
+            .update(paymentLinks)
+            .set({ status: 'paid', gatewayRef: paymentRef, paidAt: new Date() })
+            .where(and(eq(paymentLinks.invoiceId, lockedInv.id), eq(paymentLinks.orgId, lockedInv.orgId)));
+        }
+
+        const suffix = (ipn.mihpayid || crypto.randomBytes(3).toString('hex')).slice(-6).toUpperCase();
+        const paymentNumber = `PAYU-${suffix}`;
+        const noteParts = ['Reconciled via PayU IPN'];
+        if (ipn.paymentMode) noteParts.push(`mode=${ipn.paymentMode}`);
+        if (ipn.bankRefNum) noteParts.push(`bankRef=${ipn.bankRefNum}`);
+        if (ipn.additionalCharges) noteParts.push(`charges=${ipn.additionalCharges}`);
+
+        const [createdPayment] = await tx
+          .insert(payments)
+          .values({
+            orgId: lockedInv.orgId,
+            partyId: lockedInv.partyId,
+            invoiceId: lockedInv.id,
+            paymentNumber,
+            paymentDate: new Date().toISOString().slice(0, 10),
+            amount: verifiedAmt,
+            excessAmount,
+            mode: 'payu',
+            reference: paymentRef,
+            gatewayOrderId: ipn.txnid,
+            notes: noteParts.join(' · '),
+          })
+          .returning();
+
+        await tx.insert(notifications).values({
+          orgId: lockedInv.orgId,
+          title: newStatus === 'paid' ? 'PayU Payment Received' : 'PayU Partial Payment Received',
+          message: `Reconciled ${formatINR(verifiedAmt, lockedInv.currency)} for ${lockedInv.invoiceNumber} via PayU (${paymentRef}).`,
+          category: 'success',
+          linkView: 'payments',
+        });
+
+        await tx.insert(auditLogs).values({
+          orgId: lockedInv.orgId,
+          actorEmail: 'payu-ipn@webhook',
+          actorRole: 'System',
+          action: 'PAYU_WEBHOOK_RECONCILED',
+          entityType: 'payment',
+          entityId: String(createdPayment.id),
+          details: {
+            invoiceId: lockedInv.id,
+            invoiceNumber: lockedInv.invoiceNumber,
+            txnid: ipn.txnid,
+            mihpayid: ipn.mihpayid,
+            amount: verifiedAmt,
+            excessAmount,
+            newStatus,
+            paymentMode: ipn.paymentMode,
+            bankRefNum: ipn.bankRefNum,
+          },
+        });
+
+        return {
+          duplicate: false,
+          reconciled: true,
+          invoiceStatus: newStatus,
+          balanceDue: newBalance,
+          paymentNumber,
+        };
+      }
+
+      if (ipn.statusCategory === 'failure') {
+        await tx.insert(notifications).values({
+          orgId: inv.orgId,
+          title: 'PayU Payment Failed',
+          message: `Attempt for ${inv.invoiceNumber} (${formatINR(ipn.amount, inv.currency)}) failed${ipn.errorMessage ? `: ${ipn.errorMessage}` : '.'}`,
+          category: 'warning',
+          linkView: 'payments',
+        });
+        await tx.insert(auditLogs).values({
+          orgId: inv.orgId,
+          actorEmail: 'payu-ipn@webhook',
+          actorRole: 'System',
+          action: 'PAYU_WEBHOOK_FAILED',
+          entityType: 'invoice',
+          entityId: String(inv.id),
+          details: {
+            txnid: ipn.txnid,
+            mihpayid: ipn.mihpayid,
+            status: ipn.status,
+            amount: ipn.amount,
+            errorMessage: ipn.errorMessage,
+          },
+        });
+      } else if (ipn.statusCategory === 'refund') {
+        await tx.insert(notifications).values({
+          orgId: inv.orgId,
+          title: 'PayU Refund / Chargeback Alert',
+          message: `PayU reported ${ipn.status} of ${formatINR(ipn.amount, inv.currency)} for ${inv.invoiceNumber} (${paymentRef}). Please review in Payments.`,
+          category: 'warning',
+          linkView: 'payments',
+        });
+        await tx.insert(auditLogs).values({
+          orgId: inv.orgId,
+          actorEmail: 'payu-ipn@webhook',
+          actorRole: 'System',
+          action: 'PAYU_REFUND_ALERT',
+          entityType: 'invoice',
+          entityId: String(inv.id),
+          details: {
+            txnid: ipn.txnid,
+            mihpayid: ipn.mihpayid,
+            status: ipn.status,
+            amount: ipn.amount,
+            unmappedStatus: ipn.unmappedStatus,
+          },
+        });
+      }
+
+      return {
+        duplicate: false,
+        reconciled: false,
+        invoiceStatus: inv.status,
+        balanceDue: inv.balanceDue,
+        paymentNumber: null as string | null,
+      };
+    });
+
+    const accept = String(req.headers['accept'] || '');
+    const isBrowserFormPost =
+      !req.path.endsWith('/ipn') && accept.includes('text/html') && !accept.includes('application/json');
+    if (isBrowserFormPost) {
+      const params = new URLSearchParams({
+        payment_provider: 'payu',
+        payment_status: ipn.statusCategory,
+        txnid: ipn.txnid,
       });
+      res.redirect(303, `/?${params.toString()}`);
+      return;
     }
-    res.json({ ok: true, status });
+
+    res.json({
+      ok: true,
+      provider: 'payu',
+      status: ipn.status,
+      statusCategory: ipn.statusCategory,
+      invoiceId: inv.id,
+      invoiceNumber: inv.invoiceNumber,
+      amount: ipn.amount,
+      ...outcome,
+    });
+  };
+
+  router.get(['/webhooks/payu', '/webhooks/payu/ipn'], (_req, res: Response) => {
+    res.json({
+      ok: true,
+      provider: 'payu',
+      endpoint: 'ipn',
+      message: 'PayU webhook and IPN verification endpoint is active (POST form-urlencoded or JSON).',
+    });
   });
+  router.post('/webhooks/payu', handlePayuWebhookOrIpn);
+  router.post('/webhooks/payu/ipn', handlePayuWebhookOrIpn);
 
   router.post('/webhooks/zoho-payments', async (req, res: Response) => {
-    const body = req.body as { invoiceNumber?: string; orgId?: number; amount?: number; paymentId?: string; event?: string };
-    const sig = String(req.headers['x-zoho-webhook-signature'] || '');
-    if (!body.invoiceNumber || !body.orgId) {
-      res.status(400).json({ error: 'Missing Zoho webhook invoiceNumber or orgId' });
+    const schema = z.object({
+      invoiceNumber: z.string().min(1),
+      orgId: z.coerce.number().int().positive(),
+      amount: z.coerce.number().positive().optional(),
+      paymentId: z.string().optional(),
+      event: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid Zoho webhook payload' });
       return;
     }
-    const integrations = await getResolvedOrgIntegrations(Number(body.orgId));
-    if (integrations.zohoWebhookSecret) {
-      const valid = verifyZohoWebhookSignature(JSON.stringify(req.body), sig, integrations.zohoWebhookSecret);
-      if (!valid) {
-        res.status(401).json({ error: 'Invalid Zoho webhook HMAC signature' });
-        return;
-      }
+    const body = parsed.data;
+    const sig = String(req.headers['x-zoho-webhook-signature'] || '');
+    const integrations = await getResolvedOrgIntegrations(body.orgId);
+    if (!integrations.zohoWebhookSecret) {
+      res.status(503).json({ error: 'Zoho Payments webhook secret is not configured for this workspace.' });
+      return;
+    }
+    const rawPayload = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body);
+    const valid = verifyZohoWebhookSignature(rawPayload, sig, integrations.zohoWebhookSecret);
+    if (!valid) {
+      res.status(401).json({ error: 'Invalid Zoho webhook HMAC signature' });
+      return;
     }
     const [inv] = await db
       .select()
       .from(invoices)
-      .where(and(eq(invoices.orgId, Number(body.orgId)), eq(invoices.invoiceNumber, body.invoiceNumber)));
+      .where(and(eq(invoices.orgId, body.orgId), eq(invoices.invoiceNumber, body.invoiceNumber)));
     if (inv && inv.balanceDue > 0) {
       await db.update(invoices).set({ amountPaid: inv.grandTotal, balanceDue: 0, status: 'paid' }).where(eq(invoices.id, inv.id));
       await db.insert(payments).values({
@@ -5792,6 +6925,78 @@ export function createApiRouter(): Router {
         amount: inv.balanceDue,
         mode: 'zoho_payments',
         reference: body.paymentId || `ZPAY-${Date.now().toString(36).toUpperCase()}`,
+      });
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/webhooks/payglocal', async (req, res: Response) => {
+    const body = req.body as {
+      gid?: string;
+      status?: string;
+      merchantTxnId?: string;
+      customData?: { org_id?: string; invoice_id?: string };
+      data?: {
+        gid?: string;
+        status?: string;
+        merchantTxnId?: string;
+        customData?: { org_id?: string; invoice_id?: string };
+      };
+    };
+    const payload = body?.data ?? body;
+    const merchantTxnId = String(payload?.merchantTxnId || body?.merchantTxnId || '');
+    const idMatch = merchantTxnId.match(/^PGL_(\d+)_(\d+)_/);
+    const orgId = Number(payload?.customData?.org_id || body?.customData?.org_id || (idMatch ? idMatch[1] : 0));
+    const invoiceId = Number(payload?.customData?.invoice_id || body?.customData?.invoice_id || (idMatch ? idMatch[2] : 0));
+    if (!orgId || !invoiceId) {
+      res.status(400).json({ error: 'Missing org_id or invoice_id in PayGlocal webhook payload' });
+      return;
+    }
+    const integrations = await getResolvedOrgIntegrations(orgId);
+    const webhookSecret = integrations.payglocalWebhookSecret || integrations.payglocalApiKey;
+    if (!webhookSecret) {
+      res.status(503).json({ error: 'PayGlocal webhook secret is not configured for this workspace.' });
+      return;
+    }
+    const sig = String(req.headers['x-gl-digest'] || req.headers['x-payglocal-signature'] || '');
+    const rawPayload = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body);
+    if (!verifyPayglocalWebhookSignature(rawPayload, sig, webhookSecret)) {
+      res.status(401).json({ error: 'Invalid PayGlocal webhook HMAC signature' });
+      return;
+    }
+    const [inv] = await db
+      .select()
+      .from(invoices)
+      .where(and(eq(invoices.id, invoiceId), eq(invoices.orgId, orgId)));
+    const statusUpper = String(payload?.status || body?.status || '').toUpperCase();
+    const isSuccess =
+      statusUpper === 'SENT_FOR_CAPTURE' ||
+      statusUpper === 'CAPTURED' ||
+      statusUpper === 'SUCCESS' ||
+      statusUpper === 'COMPLETED';
+    if (inv && isSuccess && inv.balanceDue > 0) {
+      const ref = String(payload?.gid || body?.gid || merchantTxnId || `PGL-${Date.now().toString(36).toUpperCase()}`);
+      const amtPaid = inv.balanceDue;
+      await db.update(invoices).set({ amountPaid: inv.grandTotal, balanceDue: 0, status: 'paid', updatedAt: new Date() }).where(eq(invoices.id, inv.id));
+      await db.update(emailJobs).set({ status: 'cancelled', updatedAt: new Date() }).where(and(eq(emailJobs.invoiceId, inv.id), eq(emailJobs.status, 'pending')));
+      await db.update(paymentLinks).set({ status: 'paid', gatewayRef: ref, paidAt: new Date() }).where(and(eq(paymentLinks.invoiceId, inv.id), eq(paymentLinks.orgId, orgId)));
+      await db.insert(payments).values({
+        orgId: inv.orgId,
+        partyId: inv.partyId,
+        invoiceId: inv.id,
+        paymentNumber: `PGL-${String(Date.now()).slice(-5)}`,
+        paymentDate: new Date().toISOString().slice(0, 10),
+        amount: amtPaid,
+        mode: 'payglocal',
+        reference: ref,
+        gatewayOrderId: merchantTxnId || ref,
+      });
+      await db.insert(notifications).values({
+        orgId: inv.orgId,
+        title: 'PayGlocal Payment Received',
+        message: `Received ${formatINR(amtPaid)} for ${inv.invoiceNumber} via PayGlocal.`,
+        category: 'success',
+        linkView: 'payments',
       });
     }
     res.json({ ok: true });

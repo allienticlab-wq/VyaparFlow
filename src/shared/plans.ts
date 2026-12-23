@@ -46,6 +46,7 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
       'Bank Details & customizable UPI QR collection',
       'Standard PDF & WhatsApp invoice share links',
       'GSTR-1 B2B, B2C & HSN Excel/CSV export',
+      'Includes subtle "Powered by VyaparFlow" invoice footer',
     ],
   },
   {
@@ -70,6 +71,7 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
       '10 PDF & thermal invoice templates with UPI QR',
       'Quotes, Proformas & Delivery Challans',
       'GSTR-1 & GSTR-3B JSON, CSV & Excel exports',
+      'Includes subtle "Powered by VyaparFlow" invoice footer',
     ],
   },
   {
@@ -96,6 +98,7 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
       'Offline-ready retail counter & 5 Warehouses',
       'Automated invoice & due-date email reminders',
       'Customer Portal & Online Catalog link',
+      'White-label invoices (no VyaparFlow branding)',
     ],
   },
   {
@@ -121,6 +124,7 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlan[] = [
       'Tally XML & Bulk Excel/CSV data import',
       'Complete GST return preparation & compliance tools',
       'Full activity history & priority onboarding',
+      'White-label invoices (no VyaparFlow branding)',
     ],
   },
 ];
@@ -136,4 +140,22 @@ export function getPlanById(planId: string | undefined | null): SubscriptionPlan
 export function getPlanPriceInr(planId: PlanId, cycle: BillingCycle): number {
   const plan = getPlanById(planId);
   return cycle === 'annual' ? plan.annualTotalInr : plan.monthlyPriceInr;
+}
+
+/**
+ * Determines whether invoices, PDFs, thermal receipts, and shared portals
+ * should show the "Powered by VyaparFlow" footer.
+ * When the server provides the resolved `custom_branding` feature entitlement
+ * (which respects plan matrix, tenant overrides, and white-label add-ons),
+ * that value is authoritative; otherwise Free and Starter show branding.
+ */
+export function shouldShowPlatformBranding(
+  planId?: string | null,
+  customBrandingEnabled?: boolean | null,
+): boolean {
+  if (typeof customBrandingEnabled === 'boolean') {
+    return !customBrandingEnabled;
+  }
+  const normalized = (planId || 'free').trim().toLowerCase();
+  return normalized === 'free' || normalized === 'starter';
 }

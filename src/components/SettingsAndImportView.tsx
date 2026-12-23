@@ -1,14 +1,26 @@
-import { Building2, Download, Image as ImageIcon, Landmark, Plus, QrCode, ShieldCheck, Trash2, Upload } from 'lucide-react';
-import React, { useState } from 'react';
+import { Building2, Download, Image as ImageIcon, Landmark, Plus, QrCode, ReceiptText, ShieldCheck, Sparkles, Trash2, Type, Upload } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { downloadBlob, exportToCsv } from '../lib/export-utils.ts';
 import { authFetch } from '../lib/firebase.ts';
+import {
+  BRAND_FONT_PRESETS,
+  injectCustomGoogleFont,
+  sanitizeCustomFontName,
+  saveInvoiceStyle,
+  THERMAL_HEADER_STYLES,
+  useInvoiceStyle,
+  type BrandFontId,
+  type InvoiceStyle,
+  type PdfFontFamily,
+} from '../lib/invoice-style.ts';
 import { useUpiQrStyle } from '../lib/upi-qr-style.ts';
 import { buildUpiUri, validateGSTIN } from '../shared/gst.ts';
 import type { OrgRole, WorkspaceData } from '../types/app.ts';
 import { GstnSandboxSettingsPanel } from './GstnSandboxSettingsPanel.tsx';
 import { INVOICE_TEMPLATES } from './InvoicePreviewTemplates.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
+import { UpgradeModal } from './UpgradeModal.tsx';
 import { UpiQrCustomizerModal } from './UpiQrCustomizerModal.tsx';
 import {
   Button,
@@ -147,7 +159,33 @@ export const SettingsView: React.FC<{
   const [newBranchOpen, setNewBranchOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const qrStyle = useUpiQrStyle(workspace.organization.id);
+  const savedInvoiceStyle = useInvoiceStyle(workspace.organization.id);
+  const [invoiceStyleForm, setInvoiceStyleForm] = useState<InvoiceStyle>(savedInvoiceStyle);
+  const [customFontDraft, setCustomFontDraft] = useState(savedInvoiceStyle.customFontName);
+
+  useEffect(() => {
+    setInvoiceStyleForm(savedInvoiceStyle);
+    setCustomFontDraft(savedInvoiceStyle.customFontName);
+  }, [savedInvoiceStyle]);
+
+  const updateInvoiceStyleLive = (patch: Partial<InvoiceStyle>) => {
+    const next = { ...invoiceStyleForm, ...patch };
+    setInvoiceStyleForm(next);
+    saveInvoiceStyle(workspace.organization.id, next);
+  };
+
+  const applyCustomFontSetting = () => {
+    const safe = sanitizeCustomFontName(customFontDraft);
+    if (!safe) {
+      toast.error('Enter a valid Google Font name (letters, numbers & spaces only).');
+      return;
+    }
+    injectCustomGoogleFont(safe);
+    updateInvoiceStyleLive({ brandFont: 'custom', customFontName: safe });
+    toast.success(`Applied "${safe}" as default invoice font`);
+  };
 
   const [orgForm, setOrgForm] = useState({
     name: workspace.organization.name,
@@ -216,6 +254,7 @@ export const SettingsView: React.FC<{
       toast.error('Failed to update business settings');
       return;
     }
+    saveInvoiceStyle(workspace.organization.id, invoiceStyleForm);
     toast.success('Business profile saved');
     onRefresh();
   };
@@ -355,6 +394,209 @@ export const SettingsView: React.FC<{
               <div>
                 <label className="text-xs text-slate-500 dark:text-slate-400">Authorised Signatory</label>
                 <Input value={orgForm.signatureName} onChange={(e) => setOrgForm({ ...orgForm, signatureName: e.target.value })} className="mt-1" />
+              </div>
+            </div>
+
+            {/* PDF Brand Font & Thermal Header */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-800/40 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
+                    <Type className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <span>PDF Brand Font &amp; Thermal Header</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Applies to invoice previews, vector PDF downloads, A4/A5 prints, and 80mm/58mm POS receipts.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+                <div>
+                  <label className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    Brand Font Preset
+                  </label>
+                  <Select
+                    value={invoiceStyleForm.brandFont}
+                    onChange={(e) =>
+                      updateInvoiceStyleLive({ brandFont: e.target.value as BrandFontId })
+                    }
+                    className="mt-1 h-9 text-xs"
+                  >
+                    {BRAND_FONT_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} — {p.category}
+                      </option>
+                    ))}
+                    <option value="custom">Custom Google Font</option>
+                  </Select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    Custom Google Font Name
+                  </label>
+                  <div className="mt-1 flex items-center gap-1.5">
+                    <Input
+                      value={customFontDraft ?? ''}
+                      onChange={(e) => setCustomFontDraft(e.target.value)}
+                      placeholder="e.g. Lora, Fraunces"
+                      className="h-9 text-xs"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={applyCustomFontSetting}
+                      className="h-9 shrink-0 text-xs"
+                    >
+                      Apply
+                    </Button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    Vector PDF Font Fallback
+                  </label>
+                  <Select
+                    value={invoiceStyleForm.customFontFallback}
+                    onChange={(e) =>
+                      updateInvoiceStyleLive({
+                        customFontFallback: e.target.value as PdfFontFamily,
+                      })
+                    }
+                    className="mt-1 h-9 text-xs"
+                  >
+                    <option value="helvetica">Sans-Serif (Helvetica)</option>
+                    <option value="times">Serif (Times)</option>
+                    <option value="courier">Monospace (Courier)</option>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="border-t border-slate-200/80 dark:border-slate-700/70 pt-3.5 space-y-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                  <ReceiptText className="h-3.5 w-3.5 text-slate-500" />
+                  <span>Thermal Receipt Header (80mm / 58mm)</span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+                  <div>
+                    <label className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      Header Density
+                    </label>
+                    <Select
+                      value={invoiceStyleForm.thermalHeader}
+                      onChange={(e) =>
+                        updateInvoiceStyleLive({
+                          thermalHeader: e.target.value as InvoiceStyle['thermalHeader'],
+                        })
+                      }
+                      className="mt-1 h-9 text-xs"
+                    >
+                      {THERMAL_HEADER_STYLES.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.name}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      Default Roll Width
+                    </label>
+                    <Select
+                      value={invoiceStyleForm.thermalWidth}
+                      onChange={(e) =>
+                        updateInvoiceStyleLive({
+                          thermalWidth: e.target.value as InvoiceStyle['thermalWidth'],
+                        })
+                      }
+                      className="mt-1 h-9 text-xs"
+                    >
+                      <option value="80mm">80mm Standard Roll</option>
+                      <option value="58mm">58mm Narrow Roll</option>
+                    </Select>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      Header Tagline (Optional)
+                    </label>
+                    <Input
+                      value={invoiceStyleForm.thermalTagline ?? ''}
+                      maxLength={72}
+                      onChange={(e) =>
+                        updateInvoiceStyleLive({ thermalTagline: e.target.value })
+                      }
+                      placeholder="e.g. Fresh Daily · Est. 2018"
+                      className="mt-1 h-9 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-5 pt-0.5">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className={CHECKBOX_CLASS}
+                      checked={Boolean(invoiceStyleForm.thermalShowLogo)}
+                      onChange={(e) =>
+                        updateInvoiceStyleLive({ thermalShowLogo: e.target.checked })
+                      }
+                    />
+                    <span>Show logo (Standard Full)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className={CHECKBOX_CLASS}
+                      checked={Boolean(invoiceStyleForm.thermalShowAddress)}
+                      onChange={(e) =>
+                        updateInvoiceStyleLive({ thermalShowAddress: e.target.checked })
+                      }
+                    />
+                    <span>Show address / city</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className={CHECKBOX_CLASS}
+                      checked={Boolean(invoiceStyleForm.thermalShowContact)}
+                      onChange={(e) =>
+                        updateInvoiceStyleLive({ thermalShowContact: e.target.checked })
+                      }
+                    />
+                    <span>Show phone / email</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="border-t border-slate-200/80 dark:border-slate-700/70 pt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                {workspace.organization.showPlatformBranding ? (
+                  <>
+                    <span className="min-w-0 flex-1">
+                      <strong className="font-semibold text-slate-800 dark:text-slate-100">Powered by VyaparFlow</strong>{' '}
+                      footer appears on PDFs, thermal receipts &amp; shared links on the{' '}
+                      {workspace.entitlements?.planName || workspace.subscription?.planId || 'Free'} plan.
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => setUpgradeOpen(true)}
+                      className="h-7 shrink-0 text-[11px]"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      <span>Remove Branding</span>
+                    </Button>
+                  </>
+                ) : (
+                  <span>
+                    White-label active on the{' '}
+                    {workspace.entitlements?.planName || workspace.subscription?.planId || 'current'} plan — VyaparFlow branding is hidden on your invoices &amp; PDFs.
+                  </span>
+                )}
               </div>
             </div>
 
@@ -744,6 +986,14 @@ export const SettingsView: React.FC<{
         onOpenChange={setQrModalOpen}
         org={workspace.organization}
         onSaved={onRefresh}
+      />
+
+      <UpgradeModal
+        open={upgradeOpen}
+        onOpenChange={setUpgradeOpen}
+        workspace={workspace}
+        reason="white-label"
+        onUpgraded={onRefresh}
       />
     </div>
   );

@@ -4,8 +4,10 @@ import {
   Download,
   FilePlus2,
   Mail,
+  MessageCircle,
   Search,
   Share2,
+  Sparkles,
   Trash2,
   Truck,
 } from 'lucide-react';
@@ -13,11 +15,22 @@ import React, { useState } from 'react';
 import { toast } from 'sonner';
 import { exportToCsv } from '../lib/export-utils.ts';
 import { authFetch } from '../lib/firebase.ts';
+import { downloadInvoicePdf, invoiceRecordToPreviewDoc } from '../lib/invoice-pdf.ts';
+import { useInvoiceStyle } from '../lib/invoice-style.ts';
+import {
+  buildWhatsAppHref,
+  buildWhatsAppInvoiceMessage,
+  ensureLiveShareUrl,
+  getDaysOverdue,
+} from '../lib/whatsapp-share.ts';
 import { formatINR } from '../shared/gst.ts';
+import { getPlanById } from '../shared/plans.ts';
+import { getEffectiveLimit, isFeatureEnabled } from '../lib/features.ts';
 import type { InvoiceRecord, NavView, WorkspaceData } from '../types/app.ts';
 import { NicEwayBillModal } from './NicEwayBillModal.tsx';
 import { PaymentSdkCheckoutModal, type PaymentSdkSession } from './PaymentSdkCheckoutModal.tsx';
 import { ShareModal } from './ShareModal.tsx';
+import { UpgradeModal } from './UpgradeModal.tsx';
 import {
   Button,
   Card,
@@ -43,14 +56,119 @@ export const InvoicesView: React.FC<{
   const [sdkModalOpen, setSdkModalOpen] = useState(false);
   const [sdkSession, setSdkSession] = useState<PaymentSdkSession | null>(null);
   const [sdkInvoiceId, setSdkInvoiceId] = useState(0);
+  const [pdfBusyId, setPdfBusyId] = useState<number | null>(null);
+  const [waBusyId, setWaBusyId] = useState<number | null>(null);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [page, setPage] = useState(1);
   const pageSize = 10;
+  const invoiceStyle = useInvoiceStyle(workspace.organization.id);
+
+  // Live monthly invoice quota summary
+  const currentMonthKey = new Date().toISOString().slice(0, 7);
+  const monthlyInvoicesUsed = workspace.invoices.filter(
+    (i) => i.issueDate.slice(0, 7) === currentMonthKey && i.status !== 'void',
+  ).length;
+  const planMeta = getPlanById(workspace.entitlements?.planSlug ?? workspace.subscription?.planId);
+  const monthlyInvoiceLimit = getEffectiveLimit(
+    workspace,
+    'invoicesPerMonth',
+    planMeta.limits.invoicesPerMonth,
+  );
+  const ewayEnabled = isFeatureEnabled(workspace, 'eway_bill');
+  const whatsappEnabled = isFeatureEnabled(workspace, 'whatsapp_integration');
+  const isAtLimit = monthlyInvoiceLimit > 0 && monthlyInvoicesUsed >= monthlyInvoiceLimit;
+  const isNearLimit =
+    monthlyInvoiceLimit > 0 && monthlyInvoicesUsed / monthlyInvoiceLimit >= 0.7;
+
+  const handleOneClickWhatsApp = async (inv: InvoiceRecord) => {
+    setWaBusyId(inv.id);
+    try {
+      const party = workspace.parties.find((p) => p.id === inv.partyId);
+      const existingShare = workspace.shareLinks.find(
+        (l) => l.docType === 'invoice' && l.docId === inv.id && !l.revoked,
+      );
+      const live = await ensureLiveShareUrl({
+        orgId: workspace.organization.id,
+        docType: 'invoice',
+        docId: inv.id,
+        existingToken: existingShare?.token,
+      });
+      if (live.created) onRefresh();
+
+      const dueAmount = inv.balanceDue > 0 ? inv.balanceDue : inv.grandTotal;
+      const daysOverdue = inv.balanceDue > 0 ? getDaysOverdue(inv.dueDate) : 0;
+      const isOverdue = inv.status === 'overdue' || daysOverdue > 0;
+      const msg = buildWhatsAppInvoiceMessage({
+        orgName: workspace.organization.name,
+        customerName: party?.companyName || party?.name || 'Customer',
+        docLabel: 'invoice',
+        docNumber: inv.invoiceNumber,
+        amount: dueAmount,
+        currency: inv.currency,
+        dueDate: inv.dueDate,
+        isOverdue,
+        daysOverdue,
+        shareUrl: live.url,
+        upiVpa: workspace.organization.upiVpa,
+      });
+      const href = buildWhatsAppHref(party?.phone, msg);
+
+      // Copy message for convenience and launch WhatsApp in a new tab via anchor click
+      try {
+        await navigator.clipboard.writeText(msg);
+      } catch {
+        // Ignore clipboard errors in restricted contexts
+      }
+      const a = document.createElement('a');
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+
+      toast.success(
+        isOverdue
+          ? `Overdue WhatsApp reminder ready for ${party?.companyName || party?.name || inv.invoiceNumber} (copied to clipboard)`
+          : `WhatsApp share ready for ${inv.invoiceNumber} (copied to clipboard)`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not prepare WhatsApp link');
+    } finally {
+      setWaBusyId(null);
+    }
+  };
+
+  const handleDownloadRowPdf = async (inv: InvoiceRecord) => {
+    setPdfBusyId(inv.id);
+    try {
+      const party = workspace.parties.find((p) => p.id === inv.partyId);
+      const filename = await downloadInvoicePdf(
+        workspace.organization,
+        party,
+        invoiceRecordToPreviewDoc(inv),
+        {
+          accentColor: workspace.organization.brandColor || undefined,
+          copyLabel: 'original',
+          invoiceStyle,
+        },
+      );
+      toast.success(`Downloaded ${filename}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'PDF download failed');
+    } finally {
+      setPdfBusyId(null);
+    }
+  };
 
   const handleQuickCollect = async (inv: InvoiceRecord) => {
     try {
-      const provider = workspace.integrations?.payuEnabled === false && workspace.integrations?.zohoEnabled
-        ? 'zoho_payments'
-        : 'payu';
+      const intg = workspace.integrations;
+      const provider = intg?.payuEnabled !== false
+        ? 'payu'
+        : intg?.zohoEnabled !== false
+          ? 'zoho_payments'
+          : 'payglocal';
       const resp = await authFetch('/api/payments/sdk/initiate', {
         method: 'POST',
         orgId: workspace.organization.id,
@@ -182,12 +300,50 @@ export const InvoicesView: React.FC<{
               <span>Select Unpaid ({unpaidIds.length})</span>
             </Button>
           )}
-          <Button size="sm" onClick={() => onNavigate('invoice-editor')}>
+          <Button
+            size="sm"
+            onClick={() => {
+              if (isAtLimit) {
+                setUpgradeOpen(true);
+                return;
+              }
+              onNavigate('invoice-editor');
+            }}
+          >
             <FilePlus2 className="h-4 w-4" />
             <span>New GST Invoice</span>
           </Button>
         </div>
       </div>
+
+      {/* Inline Monthly Plan Limit Meter */}
+      {(isNearLimit || isAtLimit) && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
+            isAtLimit
+              ? 'border-rose-200 bg-rose-50/70 text-rose-900 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-200'
+              : 'border-amber-200 bg-amber-50/70 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
+            <span className="font-medium">
+              {isAtLimit
+                ? `Monthly limit reached (${monthlyInvoicesUsed}/${monthlyInvoiceLimit} invoices on ${planMeta.name}).`
+                : `You have used ${monthlyInvoicesUsed} of ${monthlyInvoiceLimit} invoices this month (${planMeta.name} plan).`}
+            </span>
+            <div className="hidden sm:block h-1.5 w-28 overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+              <div
+                className={`h-full rounded-full ${isAtLimit ? 'bg-rose-600' : 'bg-amber-500'}`}
+                style={{ width: `${Math.min(100, Math.round((monthlyInvoicesUsed / monthlyInvoiceLimit) * 100))}%` }}
+              />
+            </div>
+          </div>
+          <Button size="sm" onClick={() => setUpgradeOpen(true)}>
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>Upgrade Plan</span>
+          </Button>
+        </div>
+      )}
 
       {selectedIds.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs dark:border-indigo-900 dark:bg-indigo-950/40">
@@ -310,7 +466,7 @@ export const InvoicesView: React.FC<{
                               <CreditCard className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                             </Button>
                           )}
-                          {inv.isFinalized && inv.status !== 'void' && (
+                          {ewayEnabled && inv.isFinalized && inv.status !== 'void' && (
                             <Button
                               size="sm"
                               variant="ghost"
@@ -333,8 +489,38 @@ export const InvoicesView: React.FC<{
                           <Button
                             size="sm"
                             variant="ghost"
+                            disabled={pdfBusyId === inv.id}
+                            onClick={() => handleDownloadRowPdf(inv)}
+                            title="Download Vector PDF"
+                          >
+                            <Download className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                          </Button>
+                          {whatsappEnabled && inv.status !== 'void' && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={waBusyId === inv.id}
+                              onClick={() => handleOneClickWhatsApp(inv)}
+                              title={
+                                inv.status === 'overdue' || (inv.balanceDue > 0 && getDaysOverdue(inv.dueDate) > 0)
+                                  ? 'Send Overdue WhatsApp Reminder'
+                                  : 'Send on WhatsApp'
+                              }
+                            >
+                              <MessageCircle
+                                className={`h-3.5 w-3.5 ${
+                                  inv.status === 'overdue' || (inv.balanceDue > 0 && getDaysOverdue(inv.dueDate) > 0)
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-emerald-600 dark:text-emerald-400'
+                                }`}
+                              />
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
                             onClick={() => setShareInvoice(inv)}
-                            title="Share Invoice / WhatsApp / Email"
+                            title="Share Invoice / Email / Link"
                           >
                             <Share2 className="h-3.5 w-3.5" />
                           </Button>
@@ -409,6 +595,14 @@ export const InvoicesView: React.FC<{
         orgId={workspace.organization.id}
         invoiceId={sdkInvoiceId}
         onSuccess={onRefresh}
+      />
+      <UpgradeModal
+        open={upgradeOpen}
+        onOpenChange={setUpgradeOpen}
+        workspace={workspace}
+        reason="invoices"
+        onUpgraded={onRefresh}
+        onOpenFullBilling={(view) => onNavigate(view)}
       />
     </div>
   );

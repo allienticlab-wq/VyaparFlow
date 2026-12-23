@@ -7,7 +7,9 @@ import {
   Circle,
   FilePlus2,
   IndianRupee,
+  MessageCircle,
   ShoppingCart,
+  Sparkles,
   Users,
 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
@@ -22,8 +24,16 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import {
+  buildWhatsAppHref,
+  buildWhatsAppInvoiceMessage,
+  getDaysOverdue,
+} from '../lib/whatsapp-share.ts';
+import { getEffectiveLimit, isFeatureEnabled } from '../lib/features.ts';
 import { formatINR } from '../shared/gst.ts';
+import { getPlanById } from '../shared/plans.ts';
 import type { NavView, WorkspaceData } from '../types/app.ts';
+import { UpgradeModal } from './UpgradeModal.tsx';
 import { Button, Card, StatusLabel, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
 
 const CHART_TOOLTIP_STYLE: React.CSSProperties = {
@@ -38,8 +48,10 @@ const CHART_TOOLTIP_STYLE: React.CSSProperties = {
 export const DashboardView: React.FC<{
   workspace: WorkspaceData;
   onNavigate: (view: NavView, invoiceId?: number) => void;
-}> = ({ workspace, onNavigate }) => {
+  onRefresh?: () => void;
+}> = ({ workspace, onNavigate, onRefresh }) => {
   const { invoices, payments, expenses, purchases, parties, organization } = workspace;
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [checklistDismissed, setChecklistDismissed] = useState<boolean>(() => {
     try {
       return localStorage.getItem(`vf-setup-dismissed-${organization.id}`) === '1';
@@ -59,6 +71,48 @@ export const DashboardView: React.FC<{
     (i) => i.status === 'overdue' || (i.balanceDue > 0 && i.dueDate < todayStr),
   );
   const totalOverdue = overdueInvoices.reduce((s, i) => s + i.balanceDue, 0);
+  const oldestOverdue = [...overdueInvoices].sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0];
+  const oldestOverdueParty = oldestOverdue
+    ? parties.find((p) => p.id === oldestOverdue.partyId)
+    : undefined;
+  const oldestOverdueShare = oldestOverdue
+    ? workspace.shareLinks.find(
+        (l) => l.docType === 'invoice' && l.docId === oldestOverdue.id && !l.revoked,
+      )
+    : undefined;
+  const oldestOverdueWaHref = oldestOverdue
+    ? buildWhatsAppHref(
+        oldestOverdueParty?.phone,
+        buildWhatsAppInvoiceMessage({
+          orgName: organization.name,
+          customerName: oldestOverdueParty?.companyName || oldestOverdueParty?.name || 'Customer',
+          docLabel: 'invoice',
+          docNumber: oldestOverdue.invoiceNumber,
+          amount: oldestOverdue.balanceDue,
+          currency: oldestOverdue.currency,
+          dueDate: oldestOverdue.dueDate,
+          isOverdue: true,
+          daysOverdue: getDaysOverdue(oldestOverdue.dueDate, todayStr),
+          shareUrl: oldestOverdueShare
+            ? `${window.location.origin}/?share=${oldestOverdueShare.token}`
+            : `${window.location.origin}/?portal=${oldestOverdueParty?.portalToken || ''}`,
+          upiVpa: organization.upiVpa,
+        }),
+      )
+    : '';
+  const currentMonthKey = todayStr.slice(0, 7);
+  const monthlyInvoicesUsed = invoices.filter(
+    (i) => i.issueDate.slice(0, 7) === currentMonthKey && i.status !== 'void',
+  ).length;
+  const planMeta = getPlanById(workspace.entitlements?.planSlug ?? workspace.subscription?.planId);
+  const monthlyInvoiceLimit = getEffectiveLimit(
+    workspace,
+    'invoicesPerMonth',
+    planMeta.limits.invoicesPerMonth,
+  );
+  const whatsappEnabled = isFeatureEnabled(workspace, 'whatsapp_integration');
+  const quotaPct =
+    monthlyInvoiceLimit > 0 ? Math.min(100, Math.round((monthlyInvoicesUsed / monthlyInvoiceLimit) * 100)) : 0;
   const totalPaid = payments
     .filter((p) => p.status === 'completed')
     .reduce((s, p) => s + p.amount, 0);
@@ -216,14 +270,49 @@ export const DashboardView: React.FC<{
               <strong className="font-mono">{formatINR(totalOverdue)}</strong> require follow-up.
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {whatsappEnabled && oldestOverdueWaHref && (
+              <a
+                href={oldestOverdueWaHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors"
+              >
+                <MessageCircle className="h-3.5 w-3.5" />
+                <span>WhatsApp Reminder</span>
+              </a>
+            )}
             <Button size="sm" variant="outline" onClick={() => onNavigate('notifications')}>
-              <span>Send Reminders</span>
+              <span>Email Reminders</span>
             </Button>
             <Button size="sm" onClick={() => onNavigate('invoices')}>
               <span>Review Invoices</span>
             </Button>
           </div>
+        </div>
+      )}
+
+      {/* Subtle Monthly Plan Limit Bar (shown when approaching or at limit) */}
+      {monthlyInvoiceLimit > 0 && quotaPct >= 70 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200/80 bg-indigo-50/60 px-4 py-2.5 text-xs text-slate-800 dark:border-indigo-900/60 dark:bg-indigo-950/30 dark:text-slate-200">
+          <div className="flex flex-wrap items-center gap-3">
+            <span>
+              <strong className="font-mono tabular-nums">
+                {monthlyInvoicesUsed} / {monthlyInvoiceLimit}
+              </strong>{' '}
+              monthly invoices used on your <strong>{planMeta.name}</strong> plan ({quotaPct}%).
+            </span>
+            <div className="hidden sm:block h-1.5 w-28 overflow-hidden rounded-full bg-indigo-200/70 dark:bg-indigo-900/60">
+              <div
+                className={`h-full rounded-full ${quotaPct >= 95 ? 'bg-rose-600' : 'bg-indigo-600'}`}
+                style={{ width: `${quotaPct}%` }}
+              />
+            </div>
+          </div>
+          <Button size="sm" onClick={() => setUpgradeOpen(true)}>
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>Upgrade Plan</span>
+          </Button>
         </div>
       )}
 
@@ -540,6 +629,15 @@ export const DashboardView: React.FC<{
           )}
         </Card>
       </div>
+
+      <UpgradeModal
+        open={upgradeOpen}
+        onOpenChange={setUpgradeOpen}
+        workspace={workspace}
+        reason="invoices"
+        onUpgraded={onRefresh}
+        onOpenFullBilling={(view) => onNavigate(view)}
+      />
     </div>
   );
 };

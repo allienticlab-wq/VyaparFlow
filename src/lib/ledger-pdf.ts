@@ -602,6 +602,7 @@ export async function generatePartyLedgerPdfDoc(
       orgDisplayName,
       organization.gstin ? `GSTIN: ${organization.gstin}` : '',
       organization.email || organization.phone || '',
+      organization.showPlatformBranding ? 'Powered by VyaparFlow' : '',
     ]
       .filter(Boolean)
       .join('  ·  ');

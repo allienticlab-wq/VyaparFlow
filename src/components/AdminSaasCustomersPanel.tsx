@@ -125,7 +125,7 @@ export const AdminSaasCustomersPanel: React.FC<{ onRefresh: () => void }> = ({ o
 
   const [markPaidTarget, setMarkPaidTarget] = useState<SaasInvoiceRow | null>(null);
   const [markPaidForm, setMarkPaidForm] = useState({
-    paymentProvider: 'manual' as 'payu' | 'zoho_payments' | 'bank_transfer' | 'upi' | 'manual',
+    paymentProvider: 'manual' as 'payu' | 'zoho_payments' | 'payglocal' | 'bank_transfer' | 'upi' | 'manual',
     gatewayRef: '',
   });
   const [markingPaid, setMarkingPaid] = useState(false);
@@ -960,6 +960,7 @@ export const AdminSaasCustomersPanel: React.FC<{ onRefresh: () => void }> = ({ o
             >
               <option value="payu">PayU India</option>
               <option value="zoho_payments">Zoho Payments</option>
+              <option value="payglocal">PayGlocal</option>
               <option value="upi">Direct UPI</option>
               <option value="bank_transfer">NEFT / IMPS Bank Transfer</option>
               <option value="manual">Manual / Offline</option>

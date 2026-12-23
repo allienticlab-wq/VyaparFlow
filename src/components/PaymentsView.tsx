@@ -53,7 +53,7 @@ export const PaymentsView: React.FC<{
 
   const [linkForm, setLinkForm] = useState({
     invoiceId: openInvoices[0]?.id ?? 0,
-    provider: 'upi' as 'payu' | 'zoho_payments' | 'upi',
+    provider: 'upi' as 'payu' | 'zoho_payments' | 'payglocal' | 'upi',
   });
   const [sdkModalOpen, setSdkModalOpen] = useState(false);
   const [sdkSession, setSdkSession] = useState<PaymentSdkSession | null>(null);
@@ -125,7 +125,7 @@ export const PaymentsView: React.FC<{
     onRefresh();
   };
 
-  const handleLaunchSdk = async (invoiceId: number, provider: 'payu' | 'zoho_payments') => {
+  const handleLaunchSdk = async (invoiceId: number, provider: 'payu' | 'zoho_payments' | 'payglocal') => {
     if (!invoiceId) {
       toast.error('Please select an open invoice first');
       return;
@@ -301,14 +301,14 @@ export const PaymentsView: React.FC<{
                 </button>
               )}
               {isPlatformAdmin && upiInv && upiInv.balanceDue > 0 && (
-                <div className="mt-4 grid w-full grid-cols-2 gap-2">
+                <div className="mt-4 grid w-full grid-cols-1 sm:grid-cols-3 gap-2">
                   <Button
                     size="sm"
                     variant="outline"
                     disabled={initiatingSdk}
                     onClick={() => handleLaunchSdk(upiInv.id, 'payu')}
                   >
-                    Pay via PayU
+                    PayU
                   </Button>
                   <Button
                     size="sm"
@@ -316,7 +316,15 @@ export const PaymentsView: React.FC<{
                     disabled={initiatingSdk}
                     onClick={() => handleLaunchSdk(upiInv.id, 'zoho_payments')}
                   >
-                    Pay via Zoho
+                    Zoho Payments
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={initiatingSdk}
+                    onClick={() => handleLaunchSdk(upiInv.id, 'payglocal')}
+                  >
+                    PayGlocal
                   </Button>
                 </div>
               )}
@@ -495,6 +503,7 @@ export const PaymentsView: React.FC<{
                   <option value="upi">UPI</option>
                   {isPlatformAdmin && <option value="payu">PayU India</option>}
                   {isPlatformAdmin && <option value="zoho_payments">Zoho Payments</option>}
+                  {isPlatformAdmin && <option value="payglocal">PayGlocal</option>}
                   <option value="bank_transfer">NEFT / RTGS / IMPS</option>
                   <option value="cash">Cash</option>
                   <option value="card">Card</option>
@@ -554,12 +563,13 @@ export const PaymentsView: React.FC<{
             <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Gateway Provider</label>
             <Select
               value={linkForm.provider}
-              onChange={(e) => setLinkForm({ ...linkForm, provider: e.target.value as 'payu' | 'zoho_payments' | 'upi' })}
+              onChange={(e) => setLinkForm({ ...linkForm, provider: e.target.value as 'payu' | 'zoho_payments' | 'payglocal' | 'upi' })}
               className="mt-1"
             >
               <option value="upi">Direct UPI QR / Intent</option>
               {isPlatformAdmin && <option value="payu">PayU India SDK (UPI / Cards / Netbanking)</option>}
               {isPlatformAdmin && <option value="zoho_payments">Zoho Payments SDK</option>}
+              {isPlatformAdmin && <option value="payglocal">PayGlocal PayCollect</option>}
             </Select>
           </div>
           <div className="flex justify-end gap-2 pt-2">

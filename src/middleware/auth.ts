@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { orgMembers, users } from '../db/schema.ts';
+import { orgMembers, organizations, userSessions, users } from '../db/schema.ts';
 import { verifySessionToken } from '../server/crypto-utils.ts';
 
 export type OrgRole = 'Admin' | 'Accountant' | 'Sales' | 'Staff' | 'Viewer';
@@ -19,6 +19,8 @@ export interface AuthRequest extends Request {
   user?: AuthUser;
   dbUserId?: number;
   isPlatformAdmin?: boolean;
+  sessionId?: string;
+  impersonatedBy?: number;
   orgId?: number;
   orgRole?: OrgRole;
 }
@@ -143,6 +145,25 @@ export const requireAuth = async (
       res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
       return;
     }
+
+    if (payload.sid) {
+      const [sessionRow] = await db
+        .select()
+        .from(userSessions)
+        .where(eq(userSessions.sessionId, payload.sid));
+      if (!sessionRow || sessionRow.revokedAt || new Date(sessionRow.expiresAt).getTime() <= Date.now()) {
+        if (usedCookie) clearSessionCookie(req, res);
+        res.status(401).json({ error: 'Your session was revoked or expired. Please sign in again.' });
+        return;
+      }
+      // Best-effort lastSeenAt heartbeat (do not block request)
+      void db
+        .update(userSessions)
+        .set({ lastSeenAt: new Date() })
+        .where(eq(userSessions.id, sessionRow.id))
+        .catch(() => {});
+    }
+
     const [dbUser] = await db.select().from(users).where(eq(users.id, payload.userId));
     if (!dbUser || !dbUser.isActive) {
       if (usedCookie) clearSessionCookie(req, res);
@@ -159,6 +180,8 @@ export const requireAuth = async (
     };
     req.dbUserId = dbUser.id;
     req.isPlatformAdmin = Boolean(dbUser.isPlatformAdmin);
+    req.sessionId = payload.sid;
+    req.impersonatedBy = payload.impersonatedBy;
     next();
   } catch (error) {
     console.error('Error verifying auth token:', error);
@@ -171,9 +194,9 @@ export const requirePlatformAdmin = (
   res: Response,
   next: NextFunction,
 ): void => {
-  if (!req.isPlatformAdmin) {
+  if (!req.isPlatformAdmin || req.impersonatedBy) {
     res.status(403).json({
-      error: 'Forbidden: PayU, Zoho Payments, and platform settings are restricted to the Platform Admin.',
+      error: 'Forbidden: Platform administration settings are restricted to authenticated Platform Admins.',
     });
     return;
   }
@@ -188,6 +211,39 @@ export const requireOrgAccess = (minRole: OrgRole = 'Viewer') => {
       if (!orgId || Number.isNaN(orgId) || !req.dbUserId) {
         res.status(400).json({ error: 'Missing or invalid organization context' });
         return;
+      }
+
+      const [orgRow] = await db
+        .select({ id: organizations.id, status: organizations.status, suspendedReason: organizations.suspendedReason })
+        .from(organizations)
+        .where(eq(organizations.id, orgId));
+      if (!orgRow) {
+        res.status(404).json({ error: 'Business workspace not found' });
+        return;
+      }
+
+      const isSupportSession = Boolean(req.impersonatedBy);
+      const isReadOrSupportPath =
+        req.path.startsWith('/saas/entitlements') ||
+        req.path.startsWith('/saas/tickets') ||
+        req.path.startsWith('/saas/announcements') ||
+        req.path.startsWith('/subscription');
+
+      if (!req.isPlatformAdmin && !isSupportSession && !isReadOrSupportPath) {
+        if (orgRow.status === 'suspended' || orgRow.status === 'blocked') {
+          res.status(403).json({
+            error: `This business workspace is ${orgRow.status}${orgRow.suspendedReason ? `: ${orgRow.suspendedReason}` : '. Please contact support.'}`,
+            code: 'WORKSPACE_SUSPENDED',
+          });
+          return;
+        }
+        if (orgRow.status === 'archived' || orgRow.status === 'deleted') {
+          res.status(403).json({
+            error: 'This business workspace has been archived.',
+            code: 'WORKSPACE_ARCHIVED',
+          });
+          return;
+        }
       }
 
       const memberships = await db

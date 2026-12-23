@@ -13,8 +13,16 @@ import {
 import React, { useState } from 'react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
+import { downloadInvoicePdf, invoiceRecordToPreviewDoc } from '../lib/invoice-pdf.ts';
+import { loadInvoiceStyle } from '../lib/invoice-style.ts';
 import { formatINR } from '../shared/gst.ts';
 import { interpolateEmailTemplate } from '../shared/scheduler-utils.ts';
+import {
+  buildWhatsAppHref,
+  buildWhatsAppInvoiceMessage,
+  ensureLiveShareUrl,
+  getDaysOverdue,
+} from '../lib/whatsapp-share.ts';
 import type { WorkspaceData } from '../types/app.ts';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 import { Button, Input, Modal, Select, Textarea } from './ui/primitives.tsx';
@@ -95,21 +103,16 @@ export const ShareModal: React.FC<{
   });
 
   const ensureShareLink = async (): Promise<string> => {
-    if (existingLink) return `${window.location.origin}/?share=${existingLink.token}`;
-    const resp = await authFetch('/api/share-links', {
-      method: 'POST',
+    const res = await ensureLiveShareUrl({
       orgId: workspace.organization.id,
-      body: JSON.stringify({
-        docType,
-        docId,
-        passcode: passcode.trim() || undefined,
-        expiresDays: expiresDays ? Number(expiresDays) : undefined,
-      }),
+      docType,
+      docId,
+      existingToken: existingLink?.token,
+      passcode,
+      expiresDays: expiresDays ? Number(expiresDays) : undefined,
     });
-    if (!resp.ok) throw new Error('Failed to create share link');
-    const created = await resp.json();
-    onRefresh();
-    return `${window.location.origin}/?share=${created.token}`;
+    if (res.created) onRefresh();
+    return res.url;
   };
 
   const handleCopyLink = async () => {
@@ -153,38 +156,45 @@ export const ShareModal: React.FC<{
     }
   };
 
-  const phoneDigits = (party?.phone || '').replace(/\D/g, '');
-  const waTargetPhone =
-    phoneDigits.length === 10
-      ? `91${phoneDigits}`
-      : phoneDigits.length >= 11
-        ? phoneDigits
-        : '';
+  const daysOverdue = docType === 'invoice' && dueDate && amount > 0 ? getDaysOverdue(dueDate) : 0;
+  const isOverdueDoc = daysOverdue > 0;
   const waLinkPreview = shareUrl || `${window.location.origin}/?portal=${party?.portalToken || ''}`;
-  const waMessage = [
-    `Hello ${party?.companyName || party?.name || 'Customer'},`,
-    ``,
-    `Here is ${docType === 'quote' ? 'document' : docType.replace('_', ' ')} *${docNumber}* from *${workspace.organization.name}*.`,
-    `Amount: *${formatINR(amount)}*${dueDate ? ` · Due: ${dueDate}` : ''}`,
-    ``,
-    `View PDF & Pay Online: ${waLinkPreview}`,
-  ].join('\n');
-  const whatsappHref = `https://wa.me/${waTargetPhone}?text=${encodeURIComponent(waMessage)}`;
+  const waMessage = buildWhatsAppInvoiceMessage({
+    orgName: workspace.organization.name,
+    customerName: party?.companyName || party?.name || 'Customer',
+    docLabel: docType === 'quote' ? 'document' : docType.replace('_', ' '),
+    docNumber,
+    amount,
+    dueDate,
+    isOverdue: isOverdueDoc,
+    daysOverdue,
+    shareUrl: waLinkPreview,
+    upiVpa: workspace.organization.upiVpa,
+  });
+  const whatsappHref = buildWhatsAppHref(party?.phone, waMessage);
 
   const handleCopyWhatsAppMessage = async () => {
     try {
       setLoading(true);
       const url = await ensureShareLink();
-      const fullMsg = [
-        `Hello ${party?.companyName || party?.name || 'Customer'},`,
-        ``,
-        `Here is ${docType === 'quote' ? 'document' : docType.replace('_', ' ')} *${docNumber}* from *${workspace.organization.name}*.`,
-        `Amount: *${formatINR(amount)}*${dueDate ? ` · Due: ${dueDate}` : ''}`,
-        ``,
-        `View PDF & Pay Online: ${url}`,
-      ].join('\n');
+      const fullMsg = buildWhatsAppInvoiceMessage({
+        orgName: workspace.organization.name,
+        customerName: party?.companyName || party?.name || 'Customer',
+        docLabel: docType === 'quote' ? 'document' : docType.replace('_', ' '),
+        docNumber,
+        amount,
+        dueDate,
+        isOverdue: isOverdueDoc,
+        daysOverdue,
+        shareUrl: url,
+        upiVpa: workspace.organization.upiVpa,
+      });
       await navigator.clipboard.writeText(fullMsg);
-      toast.success('WhatsApp message & live link copied');
+      toast.success(
+        isOverdueDoc
+          ? 'Overdue WhatsApp reminder & live payment link copied'
+          : 'WhatsApp message & live link copied',
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to prepare WhatsApp message');
     } finally {
@@ -282,7 +292,40 @@ export const ShareModal: React.FC<{
               <Copy className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
               <span>Copy Link</span>
             </Button>
-            <Button variant="outline" onClick={() => { onOpenChange(false); setTimeout(() => window.print(), 150); }} className="justify-start">
+            <Button
+              variant="outline"
+              onClick={async () => {
+                if (docType === 'invoice') {
+                  const inv = workspace.invoices.find((i) => i.id === docId);
+                  if (inv) {
+                    try {
+                      setLoading(true);
+                      const filename = await downloadInvoicePdf(
+                        workspace.organization,
+                        party,
+                        invoiceRecordToPreviewDoc(inv),
+                        {
+                          accentColor: workspace.organization.brandColor || undefined,
+                          copyLabel: 'original',
+                          invoiceStyle: loadInvoiceStyle(workspace.organization.id),
+                        },
+                      );
+                      toast.success(`Downloaded ${filename}`);
+                      return;
+                    } catch (err) {
+                      toast.error(err instanceof Error ? err.message : 'PDF generation failed');
+                      return;
+                    } finally {
+                      setLoading(false);
+                    }
+                  }
+                }
+                onOpenChange(false);
+                setTimeout(() => window.print(), 150);
+              }}
+              disabled={loading}
+              className="justify-start"
+            >
               <Download className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
               <span>Download PDF</span>
             </Button>
@@ -387,6 +430,19 @@ export const ShareModal: React.FC<{
 
       {tab === 'email' && (
         <form onSubmit={handleSendEmail} className="space-y-3">
+          <div
+            className={`rounded-lg border px-3 py-2 text-[11px] flex items-center justify-between gap-2 ${
+              workspace.integrations?.emailProvider && workspace.integrations.emailProvider !== 'sandbox'
+                ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300'
+                : 'border-amber-200 bg-amber-50/70 text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300'
+            }`}
+          >
+            <span>
+              {workspace.integrations?.emailProvider && workspace.integrations.emailProvider !== 'sandbox'
+                ? `Live email delivery active (${workspace.integrations.emailProvider.toUpperCase()})`
+                : 'Sandbox Mode: emails are logged in Emails & Alerts instead of sent externally. Connect SMTP or Resend in Admin Portal for live delivery.'}
+            </span>
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Recipient Email</label>

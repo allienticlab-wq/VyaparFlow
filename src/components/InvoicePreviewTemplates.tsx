@@ -6,6 +6,13 @@ import {
   getStateByCode,
   type SupplyType,
 } from '../shared/gst.ts';
+import {
+  normalizeInvoiceStyle,
+  resolveBodyFontCss,
+  resolveHeadingFontCss,
+  useInvoiceStyle,
+  type InvoiceStyle,
+} from '../lib/invoice-style.ts';
 import { useUpiQrStyle } from '../lib/upi-qr-style.ts';
 import type { Organization, Party } from '../types/app.ts';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
@@ -126,12 +133,88 @@ const DigitalSignatureSeal: React.FC<{ color?: string }> = ({ color = '#1e3a8a' 
   </svg>
 );
 
-export const InvoicePreviewSheet: React.FC<{
+export interface InvoicePreviewSheetProps {
   org: Organization;
   party?: Party;
   doc: PreviewDocumentData;
-}> = ({ org, party, doc }) => {
-  const brandColor = org.brandColor || '#4f46e5';
+  accentColor?: string;
+  copyLabel?: string;
+  paperSize?: 'a4' | 'a5' | 'thermal80' | 'thermal58';
+  invoiceStyle?: Partial<InvoiceStyle>;
+  showPlatformBranding?: boolean;
+}
+
+export const InvoicePreviewSheet: React.FC<InvoicePreviewSheetProps> = (props) => {
+  const savedStyle = useInvoiceStyle(props.org.id);
+  const resolvedStyle = normalizeInvoiceStyle({
+    ...savedStyle,
+    ...(props.invoiceStyle ?? {}),
+  });
+  const showBranding = props.showPlatformBranding ?? Boolean(props.org.showPlatformBranding);
+  const isThermalSheet =
+    props.paperSize === 'thermal80' ||
+    props.paperSize === 'thermal58' ||
+    props.doc.templateId === 'thermal-80mm';
+  const fontVars = {
+    '--inv-heading-font': resolveHeadingFontCss(resolvedStyle),
+    '--inv-body-font': resolveBodyFontCss(resolvedStyle),
+  } as React.CSSProperties;
+
+  return (
+    <div className="invoice-font-scope" style={fontVars}>
+      <InvoicePreviewSheetInner {...props} resolvedStyle={resolvedStyle} showBranding={showBranding} />
+      {showBranding && !isThermalSheet && (
+        <div
+          className={`mt-2 flex items-center justify-center gap-1.5 border-t border-slate-200/80 pt-2 pb-1 text-[10px] text-slate-500 print-section-avoid ${
+            props.paperSize === 'a5' ? 'max-w-[560px] mx-auto' : ''
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className="inline-block h-1.5 w-1.5 rounded-full bg-indigo-600/80"
+          />
+          <span>Powered by</span>
+          <span className="font-semibold tracking-tight text-slate-700">VyaparFlow</span>
+          <span className="text-slate-300">·</span>
+          <span className="text-slate-400">GST Billing &amp; Invoicing</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const InvoicePreviewSheetInner: React.FC<
+  InvoicePreviewSheetProps & { resolvedStyle: InvoiceStyle; showBranding: boolean }
+> = ({ org, party, doc, accentColor, copyLabel, paperSize, resolvedStyle, showBranding }) => {
+  const brandColor = accentColor || org.brandColor || '#4f46e5';
+  const copyBadgeText =
+    copyLabel === 'original'
+      ? 'ORIGINAL FOR RECIPIENT'
+      : copyLabel === 'duplicate'
+        ? 'DUPLICATE FOR TRANSPORTER'
+        : copyLabel === 'triplicate'
+          ? 'TRIPLICATE FOR SUPPLIER'
+          : copyLabel && copyLabel !== 'none'
+            ? copyLabel
+            : '';
+  const sizeClass =
+    paperSize === 'a5'
+      ? 'print-page-a5 max-w-[560px] mx-auto'
+      : paperSize === 'thermal58'
+        ? 'print-thermal-58 max-w-[240px] mx-auto'
+        : paperSize === 'thermal80'
+          ? 'print-thermal-80 max-w-[330px] mx-auto'
+          : 'print-page-a4';
+  const copyRibbon = copyBadgeText ? (
+    <div className="flex items-center justify-end mb-1.5 print-section-avoid">
+      <span
+        className="inline-block rounded border px-2 py-0.5 text-[10px] font-bold tracking-wider uppercase"
+        style={{ borderColor: brandColor, color: brandColor }}
+      >
+        {copyBadgeText}
+      </span>
+    </div>
+  ) : null;
   const calc = calculateInvoiceTotals({
     supplierStateCode: org.stateCode || '29',
     placeOfSupplyCode: doc.placeOfSupplyCode || org.stateCode || '29',
@@ -170,13 +253,202 @@ export const InvoicePreviewSheet: React.FC<{
     includeAmount: qrStyle.showAmount,
   });
 
+  const forceThermal = paperSize === 'thermal80' || paperSize === 'thermal58';
+
+  // Render compact thermal receipt early whenever user picks 58mm/80mm paper size
+  if (forceThermal || doc.templateId === 'thermal-80mm') {
+    const is58 = paperSize === 'thermal58' || (!paperSize && resolvedStyle.thermalWidth === '58mm');
+    const hdr = resolvedStyle.thermalHeader;
+    const widthClass = is58
+      ? 'print-thermal-58 max-w-[240px] p-3 text-[10px]'
+      : 'print-thermal-80 max-w-[330px] p-4 text-[11px]';
+
+    return (
+      <div className={`print-only-sheet bg-white text-slate-900 rounded-xl border border-slate-300 shadow-xs mx-auto space-y-2 ${widthClass}`}>
+        {/* Thermal Header Variant */}
+        {hdr === 'ultra-compact' ? (
+          <div className="border-b border-dashed border-slate-400 pb-1.5">
+            <div className="flex items-baseline justify-between gap-2 bg-slate-100 px-2 py-1 rounded-xs">
+              <span className="inv-heading font-bold tracking-tight truncate">
+                {org.name}
+              </span>
+              {org.gstin && (
+                <span className="font-mono text-[9px] text-slate-600 shrink-0">
+                  {is58 ? org.gstin : `GSTIN ${org.gstin}`}
+                </span>
+              )}
+            </div>
+            {resolvedStyle.thermalTagline && (
+              <div className="mt-0.5 text-center text-[9px] text-slate-500 truncate">
+                {resolvedStyle.thermalTagline}
+              </div>
+            )}
+            {(resolvedStyle.thermalShowAddress || resolvedStyle.thermalShowContact) && (
+              <div className="mt-0.5 text-center text-[9px] text-slate-500 truncate">
+                {[
+                  resolvedStyle.thermalShowAddress ? [org.city, org.pincode].filter(Boolean).join('-') : '',
+                  resolvedStyle.thermalShowContact && org.phone ? `Ph:${org.phone}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </div>
+            )}
+          </div>
+        ) : hdr === 'compact' ? (
+          <div className="text-center border-b border-dashed border-slate-400 pb-1.5 space-y-0.5">
+            {resolvedStyle.thermalShowLogo && org.logoUrl && (
+              <img
+                src={org.logoUrl}
+                alt={org.name}
+                referrerPolicy="no-referrer"
+                className={`${is58 ? 'h-7 w-7' : 'h-8 w-8'} mx-auto rounded object-contain mb-0.5`}
+              />
+            )}
+            <div className={`inv-heading font-bold leading-tight ${is58 ? 'text-xs' : 'text-sm'}`}>
+              {org.name}
+            </div>
+            {resolvedStyle.thermalTagline && (
+              <div className="text-[9px] font-medium" style={{ color: brandColor }}>
+                {resolvedStyle.thermalTagline}
+              </div>
+            )}
+            <div className="text-[9px] text-slate-600">
+              {[
+                org.gstin ? `GSTIN: ${org.gstin}` : '',
+                resolvedStyle.thermalShowContact && org.phone ? `Ph: ${org.phone}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+            {resolvedStyle.thermalShowAddress && (org.city || org.address) && (
+              <div className="text-[9px] text-slate-500 truncate">
+                {[org.city, org.pincode].filter(Boolean).join(' - ') || org.address}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="text-center border-b border-dashed border-slate-400 pb-2 space-y-0.5">
+            {resolvedStyle.thermalShowLogo && org.logoUrl && (
+              <img
+                src={org.logoUrl}
+                alt={org.name}
+                referrerPolicy="no-referrer"
+                className={`${is58 ? 'h-9 w-9' : 'h-11 w-11'} mx-auto rounded object-contain mb-1`}
+              />
+            )}
+            <div className={`inv-heading font-bold uppercase tracking-wide ${is58 ? 'text-xs' : 'text-sm'}`}>
+              {org.legalName || org.name}
+            </div>
+            {resolvedStyle.thermalTagline && (
+              <div className="text-[9.5px] font-medium" style={{ color: brandColor }}>
+                {resolvedStyle.thermalTagline}
+              </div>
+            )}
+            {resolvedStyle.thermalShowAddress && (
+              <div className="text-[9.5px] text-slate-600">
+                {[org.address, org.city, org.pincode].filter(Boolean).join(', ')}
+              </div>
+            )}
+            {org.gstin && <div className="text-[9.5px] font-mono font-semibold">GSTIN: {org.gstin}</div>}
+            {resolvedStyle.thermalShowContact && (org.phone || org.email) && (
+              <div className="text-[9.5px] text-slate-500">
+                {[org.phone ? `Ph: ${org.phone}` : '', org.email || ''].filter(Boolean).join(' · ')}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="border-b border-dashed border-slate-400 pb-1.5 space-y-0.5 text-[9.5px]">
+          <div className="flex justify-between font-mono tabular-nums">
+            <span>BILL: <strong>#{doc.invoiceNumber || 'POS'}</strong></span>
+            <span>{doc.issueDate}</span>
+          </div>
+          <div className="truncate">
+            PARTY: {party?.companyName || party?.name || 'Walk-in Customer'}
+          </div>
+          {party?.gstin && <div className="font-mono">BUYER GSTIN: {party.gstin}</div>}
+        </div>
+
+        <div className="space-y-1.5 border-b border-dashed border-slate-400 pb-1.5">
+          <div className="flex justify-between text-[9.5px] font-bold text-slate-600">
+            <span>ITEM x QTY</span>
+            <span>AMT</span>
+          </div>
+          {calc.items.map((item, idx) => (
+            <div key={idx}>
+              <div className="flex justify-between gap-2">
+                <span className="truncate">{item.name}</span>
+                <span className="font-mono font-semibold tabular-nums shrink-0">{formatINR(item.lineTotal, doc.currency)}</span>
+              </div>
+              <div className="text-[8.5px] text-slate-500 font-mono tabular-nums">
+                {item.quantity} {item.unit} x {formatINR(item.unitPrice, doc.currency)} · {item.effectiveGstRate}% GST
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="space-y-1 text-[9.5px] font-mono tabular-nums border-b border-dashed border-slate-400 pb-1.5">
+          <div className="flex justify-between">
+            <span>Taxable</span>
+            <span>{formatINR(calc.taxableSubtotal, doc.currency)}</span>
+          </div>
+          {calc.cgstTotal > 0 && (
+            <div className="flex justify-between">
+              <span>CGST</span>
+              <span>{formatINR(calc.cgstTotal, doc.currency)}</span>
+            </div>
+          )}
+          {calc.sgstTotal > 0 && (
+            <div className="flex justify-between">
+              <span>SGST</span>
+              <span>{formatINR(calc.sgstTotal, doc.currency)}</span>
+            </div>
+          )}
+          {calc.igstTotal > 0 && (
+            <div className="flex justify-between">
+              <span>IGST</span>
+              <span>{formatINR(calc.igstTotal, doc.currency)}</span>
+            </div>
+          )}
+          <div className="flex justify-between text-xs font-bold pt-1 border-t border-slate-300">
+            <span>TOTAL</span>
+            <span>{formatINR(calc.grandTotal, doc.currency)}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-col items-center pt-1 text-center space-y-1">
+          <QrCodeCanvas
+            value={upiUri}
+            size={is58 ? 64 : 76}
+            darkColor={qrStyle.fgColor}
+            lightColor={qrStyle.bgColor}
+            margin={qrStyle.margin}
+            errorCorrectionLevel={qrStyle.errorCorrection}
+            alt="UPI Payment QR"
+          />
+          {qrStyle.showVpa && (
+            <div className="text-[9px] text-slate-600">{qrStyle.caption} ({org.upiVpa})</div>
+          )}
+          <div className="text-[9px] text-slate-500 pt-0.5">Thank you for your business!</div>
+          {showBranding && (
+            <div className="mt-1 w-full border-t border-dashed border-slate-300 pt-1 text-[8.5px] font-medium tracking-wide text-slate-500">
+              Powered by <span className="font-semibold text-slate-700">VyaparFlow</span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   // ============================================================================
   // TEMPLATE 1: Modern Blue Showcase (Swipe-style full blue top banner + cards)
   // ============================================================================
   if (doc.templateId === 'modern-blue-banner') {
-    const royalBlue = '#1a56db';
+    const royalBlue = accentColor || '#1a56db';
     return (
-      <div className="print-only-sheet bg-white text-slate-900 rounded-xl border border-slate-200 shadow-xs overflow-hidden text-xs">
+      <div className={sizeClass}>
+        {copyRibbon}
+        <div className="print-only-sheet bg-white text-slate-900 rounded-xl border border-slate-200 shadow-xs overflow-hidden text-xs">
         {/* Top Royal Blue Header Banner */}
         <div className="px-6 py-5 text-white" style={{ backgroundColor: royalBlue }}>
           <div className="flex items-center justify-between gap-4">
@@ -457,6 +729,7 @@ export const InvoicePreviewSheet: React.FC<{
           </div>
         </div>
       </div>
+      </div>
     );
   }
 
@@ -466,14 +739,15 @@ export const InvoicePreviewSheet: React.FC<{
   if (doc.templateId === 'gst-boxed-hsn') {
     const isInterState = calc.igstTotal > 0 && calc.cgstTotal === 0;
     return (
+      <div className={sizeClass}>
       <div className="print-only-sheet bg-white text-slate-900 rounded-xl border border-slate-200 shadow-xs p-5 text-[11px]">
         {/* Top Title Strip */}
         <div className="relative flex items-center justify-center pb-1.5">
-          <div className="font-display text-xs font-bold tracking-wider uppercase text-blue-900">
+          <div className="font-display text-xs font-bold tracking-wider uppercase" style={{ color: accentColor || '#1e3a8a' }}>
             {calc.documentTitle}
           </div>
           <div className="absolute right-0 text-[9px] font-semibold uppercase tracking-wider text-slate-600">
-            ORIGINAL FOR RECIPIENT
+            {copyBadgeText || 'ORIGINAL FOR RECIPIENT'}
           </div>
         </div>
 
@@ -841,6 +1115,7 @@ export const InvoicePreviewSheet: React.FC<{
           Page 1 / 1 · This is a digitally signed document.
         </div>
       </div>
+      </div>
     );
   }
 
@@ -848,9 +1123,11 @@ export const InvoicePreviewSheet: React.FC<{
   // TEMPLATE 3: Clean Consulting Executive (Swipe LTIMindtree airy style)
   // ============================================================================
   if (doc.templateId === 'consulting-clean-pro') {
-    const deepNavy = '#0f4c81';
+    const deepNavy = accentColor || '#0f4c81';
     return (
-      <div className="print-only-sheet bg-white text-slate-900 rounded-xl border border-slate-200 shadow-xs p-6 sm:p-8 text-xs space-y-5">
+      <div className={sizeClass}>
+        {copyRibbon}
+        <div className="print-only-sheet bg-white text-slate-900 rounded-xl border border-slate-200 shadow-xs p-6 sm:p-8 text-xs space-y-5">
         {/* Top Row: Logo left | TAX INVOICE + Invoice # right */}
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-2.5">
@@ -1077,6 +1354,7 @@ export const InvoicePreviewSheet: React.FC<{
           Page 1 / 1 · This is a digitally signed document.
         </div>
       </div>
+      </div>
     );
   }
 
@@ -1084,9 +1362,11 @@ export const InvoicePreviewSheet: React.FC<{
   // TEMPLATE 4: Minimal Retail & E-Commerce (Swipe Amazon clean style)
   // ============================================================================
   if (doc.templateId === 'retail-minimal-clean') {
-    const navyAccent = '#1e3a8a';
+    const navyAccent = accentColor || '#1e3a8a';
     return (
-      <div className="print-only-sheet bg-white text-slate-900 rounded-xl border border-slate-200 shadow-xs p-6 sm:p-8 text-xs space-y-4">
+      <div className={sizeClass}>
+        {copyRibbon}
+        <div className="print-only-sheet bg-white text-slate-900 rounded-xl border border-slate-200 shadow-xs p-6 sm:p-8 text-xs space-y-4">
         {/* Header: TAX INVOICE + Seller Left | ORIGINAL + Logo Right */}
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-0.5 text-[11px]">
@@ -1330,6 +1610,7 @@ export const InvoicePreviewSheet: React.FC<{
           Page 1 / 1 · This is a digitally signed document.
         </div>
       </div>
+      </div>
     );
   }
 
@@ -1346,13 +1627,15 @@ export const InvoicePreviewSheet: React.FC<{
   const isBordered = doc.templateId === 'corporate-bordered';
   const isThermal = doc.templateId === 'thermal-80mm';
 
-  const effectiveBrand = isEmerald
-    ? '#059669'
-    : isSaffron
-      ? '#d97706'
-      : isObsidian
-        ? '#0f172a'
-        : brandColor;
+  const effectiveBrand = accentColor
+    ? accentColor
+    : isEmerald
+      ? '#059669'
+      : isSaffron
+        ? '#d97706'
+        : isObsidian
+          ? '#0f172a'
+          : brandColor;
 
   if (isThermal) {
     return (
@@ -1442,11 +1725,13 @@ export const InvoicePreviewSheet: React.FC<{
   }
 
   return (
-    <div
-      className={`print-only-sheet bg-white text-slate-900 rounded-xl overflow-hidden ${
-        isBordered ? 'border-2 border-slate-900 shadow-none' : 'border border-slate-200 shadow-xs'
-      } ${isCompact ? 'p-5 text-[11px] max-w-lg mx-auto' : 'p-6 sm:p-8 text-xs'}`}
-    >
+    <div className={sizeClass}>
+      {copyRibbon}
+      <div
+        className={`print-only-sheet bg-white text-slate-900 rounded-xl overflow-hidden ${
+          isBordered ? 'border-2 border-slate-900 shadow-none' : 'border border-slate-200 shadow-xs'
+        } ${isCompact || paperSize === 'a5' ? 'p-5 text-[11px] max-w-lg mx-auto' : 'p-6 sm:p-8 text-xs'}`}
+      >
       {/* Top Banner / Header */}
       <div
         className={`flex flex-wrap items-start justify-between gap-4 pb-5 ${
@@ -1773,6 +2058,7 @@ export const InvoicePreviewSheet: React.FC<{
           <div>{org.signatureName || 'Authorised Signatory'}</div>
         </div>
       </div>
+    </div>
     </div>
   );
 };

@@ -1,3 +1,4 @@
+import { Lock, ShieldOff } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { toast, Toaster } from 'sonner';
 import { AdminPortalView } from './components/AdminPortalView.tsx';
@@ -33,7 +34,10 @@ import {
 } from './components/SalesModulesView.tsx';
 import { ImportExportView, SettingsView } from './components/SettingsAndImportView.tsx';
 import { SubscriptionBillingView } from './components/SubscriptionBillingView.tsx';
+import { SuperAdminConsole } from './components/super-admin/SuperAdminConsole.tsx';
+import { UpgradeModal } from './components/UpgradeModal.tsx';
 import { Button, Modal, SkeletonRows } from './components/ui/primitives.tsx';
+import { getFeatureState, VIEW_TO_FEATURE_KEY } from './lib/features.ts';
 import { authFetch, fetchSetupStatus, logOut, restoreSession, subscribeAuthState, type SessionUser } from './lib/firebase.ts';
 import type { InvoiceRecord, NavView, Organization, OrgRole, WorkspaceData } from './types/app.ts';
 
@@ -128,12 +132,15 @@ const AuthenticatedApp: React.FC<{
   const [activeOrgId, setActiveOrgId] = useState<number>(0);
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
-  const [activeView, setActiveView] = useState<NavView>('dashboard');
+  const [activeView, setActiveView] = useState<NavView>(() =>
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/super-admin') ? 'super-admin' : 'dashboard',
+  );
   const [editingInvoiceId, setEditingInvoiceId] = useState<number | undefined>(undefined);
   const [cloneSource, setCloneSource] = useState<InvoiceRecord | undefined>(undefined);
   const [simulatedRole, setSimulatedRole] = useState<OrgRole>('Admin');
   const [pendingPosCount, setPendingPosCount] = useState(0);
   const [planLimitModal, setPlanLimitModal] = useState<{ message: string } | null>(null);
+  const [featureUpgradeOpen, setFeatureUpgradeOpen] = useState(false);
 
   useEffect(() => {
     const onPlanLimit = (ev: Event) => {
@@ -245,6 +252,13 @@ const AuthenticatedApp: React.FC<{
     setActiveView(view);
     setEditingInvoiceId(invoiceId);
     setCloneSource(cloneFrom);
+    if (typeof window !== 'undefined') {
+      if (view === 'super-admin' && !window.location.pathname.startsWith('/super-admin')) {
+        window.history.replaceState({}, '', '/super-admin');
+      } else if (view !== 'super-admin' && window.location.pathname.startsWith('/super-admin')) {
+        window.history.replaceState({}, '', '/');
+      }
+    }
   }, []);
 
   const handleMarkAllRead = async () => {
@@ -325,6 +339,21 @@ const AuthenticatedApp: React.FC<{
 
   const isPlatformAdmin = Boolean(sessionUser.isPlatformAdmin);
 
+  // VyaparFlow Platform Admin only sees dedicated Admin Console (no normal customer invoicing features)
+  if (isPlatformAdmin) {
+    return (
+      <>
+        <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
+        <SuperAdminConsole
+          adminName={sessionUser.name || sessionUser.email?.split('@')[0] || 'Admin'}
+          adminEmail={sessionUser.email || ''}
+          darkMode={darkMode}
+          onToggleDark={onToggleDark}
+        />
+      </>
+    );
+  }
+
   return (
     <>
       <Toaster position="top-right" richColors theme={darkMode ? 'dark' : 'light'} />
@@ -352,9 +381,46 @@ const AuthenticatedApp: React.FC<{
           <div className="rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
             <SkeletonRows rows={8} />
           </div>
-        ) : (
+        ) : (() => {
+          const activeFeatureKey = VIEW_TO_FEATURE_KEY[activeView];
+          const activeFeatureState = activeFeatureKey ? getFeatureState(workspace, activeFeatureKey) : null;
+          if (activeFeatureState && !activeFeatureState.enabled && !isPlatformAdmin) {
+            const isGlobalOff = activeFeatureState.source === 'global_disabled';
+            return (
+              <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  {isGlobalOff ? <ShieldOff className="h-5 w-5" /> : <Lock className="h-5 w-5" />}
+                </div>
+                <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                  {isGlobalOff ? 'Disabled by Administrator' : 'Plan Upgrade Required'}
+                </h2>
+                <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">
+                  {isGlobalOff
+                    ? 'This module is currently turned off across the platform by the administrator. Please check back later or contact support.'
+                    : 'This module is not included in your current subscription plan. Upgrade to unlock immediate access.'}
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  <Button variant="outline" onClick={() => handleNavigate('dashboard')}>
+                    Back to Dashboard
+                  </Button>
+                  {!isGlobalOff && (
+                    <Button onClick={() => setFeatureUpgradeOpen(true)}>
+                      View Plans &amp; Upgrade
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+          }
+          return (
           <>
-            {activeView === 'dashboard' && <DashboardView workspace={workspace} onNavigate={handleNavigate} />}
+            {activeView === 'dashboard' && (
+              <DashboardView
+                workspace={workspace}
+                onNavigate={handleNavigate}
+                onRefresh={() => loadWorkspace(workspace.organization.id)}
+              />
+            )}
             {activeView === 'invoices' && (
               <InvoicesView
                 workspace={workspace}
@@ -468,8 +534,20 @@ const AuthenticatedApp: React.FC<{
               />
             )}
           </>
-        )}
+          );
+        })()}
       </AppShell>
+
+      {workspace && (
+        <UpgradeModal
+          open={featureUpgradeOpen}
+          onOpenChange={setFeatureUpgradeOpen}
+          workspace={workspace}
+          reason="general"
+          onUpgraded={() => loadWorkspace(workspace.organization.id)}
+          onOpenFullBilling={(view) => handleNavigate(view)}
+        />
+      )}
 
       <Modal
         open={Boolean(planLimitModal)}

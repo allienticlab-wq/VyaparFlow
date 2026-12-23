@@ -14,6 +14,7 @@ import {
 } from '../db/schema.ts';
 import { formatINR } from '../shared/gst.ts';
 import {
+  computeIstSendTimeUtc,
   computeReminderSchedule,
   computeRetryBackoffMs,
   DEFAULT_REMINDER_CONFIG,
@@ -21,6 +22,7 @@ import {
   interpolateEmailTemplate,
   isWithinQuietHours,
   nextAllowedSendTime,
+  normalizeReminderOffsets,
   shouldSendReminderForInvoice,
 } from '../shared/scheduler-utils.ts';
 import { getResolvedOrgIntegrations } from './payment-sdks.ts';
@@ -173,32 +175,45 @@ export async function dispatchEmail(params: {
   return logRow;
 }
 
-export async function scheduleInvoiceReminders(orgId: number, invoiceId: number) {
+export async function scheduleInvoiceReminders(
+  orgId: number,
+  invoiceId: number,
+): Promise<{ scheduled: number; cancelled: number }> {
   const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
   const [inv] = await db.select().from(invoices).where(eq(invoices.id, invoiceId));
-  if (!org || !inv) return;
+  if (!org || !inv) return { scheduled: 0, cancelled: 0 };
 
-  const [party] = await db.select().from(parties).where(eq(parties.id, inv.partyId));
-  if (!party || !party.remindersEnabled) return;
-
-  const cfg = org.reminderConfig ?? DEFAULT_REMINDER_CONFIG;
-  if (!cfg.enabled) return;
-
-  // Cancel any stale pending jobs for this invoice first
-  await db
+  // Always cancel any stale pending jobs for this invoice first
+  const cancelledRows = await db
     .update(emailJobs)
     .set({ status: 'cancelled', updatedAt: new Date() })
-    .where(and(eq(emailJobs.invoiceId, invoiceId), eq(emailJobs.status, 'pending')));
+    .where(and(eq(emailJobs.invoiceId, invoiceId), eq(emailJobs.status, 'pending')))
+    .returning({ id: emailJobs.id });
+  const cancelled = cancelledRows.length;
 
-  if (!shouldSendReminderForInvoice({ status: inv.status, balanceDue: inv.balanceDue, customerRemindersEnabled: party.remindersEnabled })) {
-    return;
+  const [party] = await db.select().from(parties).where(eq(parties.id, inv.partyId));
+  if (!party || !party.remindersEnabled) return { scheduled: 0, cancelled };
+
+  const cfg = org.reminderConfig ?? DEFAULT_REMINDER_CONFIG;
+  if (!cfg.enabled) return { scheduled: 0, cancelled };
+
+  if (
+    !shouldSendReminderForInvoice({
+      status: inv.status,
+      balanceDue: inv.balanceDue,
+      customerRemindersEnabled: party.remindersEnabled,
+    })
+  ) {
+    return { scheduled: 0, cancelled };
   }
 
-  const targets = computeReminderSchedule(inv.dueDate, cfg.offsets);
+  const normalizedOffsets = normalizeReminderOffsets(cfg.offsets);
+  const targets = computeReminderSchedule(inv.dueDate, normalizedOffsets);
+  const sendHourIst = typeof cfg.sendHourIst === 'number' ? cfg.sendHourIst : 9;
   const now = new Date();
   const rowsToInsert = targets
     .map((t) => {
-      const targetDate = new Date(`${t.triggerDate}T09:00:00Z`);
+      const targetDate = computeIstSendTimeUtc(t.triggerDate, sendHourIst);
       if (targetDate.getTime() < now.getTime() - 86400_000) return null;
       const safeSend = nextAllowedSendTime(
         targetDate < now ? now : targetDate,
@@ -221,6 +236,7 @@ export async function scheduleInvoiceReminders(orgId: number, invoiceId: number)
   if (rowsToInsert.length > 0) {
     await db.insert(emailJobs).values(rowsToInsert);
   }
+  return { scheduled: rowsToInsert.length, cancelled };
 }
 
 let isQueueRunning = false;

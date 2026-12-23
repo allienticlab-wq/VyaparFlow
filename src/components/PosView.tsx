@@ -11,7 +11,13 @@ import {
   removeSyncedPosSales,
   type OfflinePosSale,
 } from '../lib/offline-pos.ts';
+import {
+  resolveBodyFontCss,
+  resolveHeadingFontCss,
+  useInvoiceStyle,
+} from '../lib/invoice-style.ts';
 import { calculateInvoiceTotals, formatINR } from '../shared/gst.ts';
+import { shouldShowPlatformBranding } from '../shared/plans.ts';
 import type { CatalogItem, WorkspaceData } from '../types/app.ts';
 import { Button, Card, Input, Select } from './ui/primitives.tsx';
 
@@ -29,7 +35,17 @@ export const PosView: React.FC<{
     workspace.parties.find((p) => p.gstTreatment === 'unregistered')?.id ?? workspace.parties[0]?.id ?? 0,
   );
   const [paymentMode, setPaymentMode] = useState<'upi' | 'cash' | 'card'>('upi');
-  const [printSize, setPrintSize] = useState<'thermal-80' | 'thermal-58' | 'a4'>('thermal-80');
+  const invoiceStyle = useInvoiceStyle(workspace.organization.id);
+  const showBranding = shouldShowPlatformBranding(
+    workspace.entitlements?.planSlug ?? workspace.subscription?.planId,
+    workspace.entitlements?.customBranding ??
+      (workspace.organization.showPlatformBranding !== undefined
+        ? !workspace.organization.showPlatformBranding
+        : null),
+  );
+  const [printSize, setPrintSize] = useState<'thermal-80' | 'thermal-58' | 'a4'>(() =>
+    invoiceStyle.thermalWidth === '58mm' ? 'thermal-58' : 'thermal-80',
+  );
   const [lastReceipt, setLastReceipt] = useState<{
     receiptNo: string;
     date: string;
@@ -218,7 +234,11 @@ export const PosView: React.FC<{
               <span>Sync {pendingQueue.length} Offline Bills</span>
             </Button>
           )}
-          <Select value={printSize} onChange={(e) => setPrintSize(e.target.value as 'thermal-80')} className="w-40 h-9 text-xs">
+          <Select
+            value={printSize}
+            onChange={(e) => setPrintSize(e.target.value as 'thermal-80' | 'thermal-58' | 'a4')}
+            className="w-40 h-9 text-xs"
+          >
             <option value="thermal-80">80mm Thermal</option>
             <option value="thermal-58">58mm Thermal</option>
             <option value="a4">A4 / A5 Sheet</option>
@@ -349,26 +369,113 @@ export const PosView: React.FC<{
           {/* Thermal Receipt Print Preview */}
           {lastReceipt && (
             <Card
-              className={`p-4 bg-white text-slate-900 font-mono text-xs ${
+              className={`invoice-font-scope p-4 bg-white text-slate-900 font-mono text-xs ${
                 printSize === 'thermal-58'
                   ? 'print-thermal-58 max-w-[230px] mx-auto'
                   : printSize === 'thermal-80'
                     ? 'print-thermal-80 max-w-[310px] mx-auto'
                     : 'print-only-sheet'
               }`}
+              style={
+                {
+                  '--inv-heading-font': resolveHeadingFontCss(invoiceStyle),
+                  '--inv-body-font': resolveBodyFontCss(invoiceStyle),
+                } as React.CSSProperties
+              }
             >
               <div className="flex items-center justify-between mb-2 no-print">
-                <span className="font-sans text-[11px] font-semibold text-emerald-700">Receipt Ready</span>
+                <span className="font-sans text-[11px] font-semibold text-emerald-700">
+                  Receipt Ready
+                </span>
                 <Button size="sm" variant="outline" onClick={() => window.print()}>
                   <Printer className="h-3.5 w-3.5" />
                   <span>Print</span>
                 </Button>
               </div>
-              <div className="text-center border-b border-dashed border-slate-300 pb-2">
-                <div className="font-bold text-sm">{workspace.organization.name}</div>
-                <div className="text-[10px]">GSTIN: {workspace.organization.gstin}</div>
-                <div className="text-[10px]">{lastReceipt.receiptNo} · {lastReceipt.date}</div>
-              </div>
+              {invoiceStyle.thermalHeader === 'ultra-compact' ? (
+                <div className="border-b border-dashed border-slate-300 pb-1.5 text-[10px]">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="inv-heading font-bold text-xs truncate">
+                      {workspace.organization.name}
+                    </span>
+                    {workspace.organization.gstin && (
+                      <span className="font-mono text-[9px] shrink-0">
+                        {workspace.organization.gstin}
+                      </span>
+                    )}
+                  </div>
+                  {invoiceStyle.thermalTagline && (
+                    <div className="text-[9px] text-slate-600 truncate">
+                      {invoiceStyle.thermalTagline}
+                    </div>
+                  )}
+                  <div className="flex justify-between text-[9px] text-slate-600 mt-0.5">
+                    <span>{lastReceipt.receiptNo}</span>
+                    <span>{lastReceipt.date}</span>
+                  </div>
+                </div>
+              ) : invoiceStyle.thermalHeader === 'compact' ? (
+                <div className="text-center border-b border-dashed border-slate-300 pb-1.5">
+                  <div className="inv-heading font-bold text-xs leading-tight">
+                    {workspace.organization.name}
+                  </div>
+                  {invoiceStyle.thermalTagline && (
+                    <div className="text-[9px] text-slate-600">{invoiceStyle.thermalTagline}</div>
+                  )}
+                  <div className="text-[9px] text-slate-700 mt-0.5">
+                    {workspace.organization.gstin ? `GSTIN: ${workspace.organization.gstin}` : ''}
+                    {invoiceStyle.thermalShowAddress && workspace.organization.city
+                      ? `${workspace.organization.gstin ? ' · ' : ''}${workspace.organization.city}`
+                      : ''}
+                    {invoiceStyle.thermalShowContact && workspace.organization.phone
+                      ? ` · ${workspace.organization.phone}`
+                      : ''}
+                  </div>
+                  <div className="text-[9px] text-slate-600">
+                    {lastReceipt.receiptNo} · {lastReceipt.date}
+                  </div>
+                </div>
+              ) : (
+                <div className="text-center border-b border-dashed border-slate-300 pb-2">
+                  {invoiceStyle.thermalShowLogo && workspace.organization.logoUrl && (
+                    <img
+                      src={workspace.organization.logoUrl}
+                      alt={workspace.organization.name}
+                      className="mx-auto mb-1 h-9 max-w-[120px] object-contain"
+                    />
+                  )}
+                  <div className="inv-heading font-bold text-sm">{workspace.organization.name}</div>
+                  {invoiceStyle.thermalTagline && (
+                    <div className="text-[10px] text-slate-600">{invoiceStyle.thermalTagline}</div>
+                  )}
+                  {invoiceStyle.thermalShowAddress &&
+                    (workspace.organization.address || workspace.organization.city) && (
+                      <div className="text-[10px] text-slate-600">
+                        {[
+                          workspace.organization.address,
+                          workspace.organization.city,
+                          workspace.organization.pincode,
+                        ]
+                          .filter(Boolean)
+                          .join(', ')}
+                      </div>
+                    )}
+                  {invoiceStyle.thermalShowContact &&
+                    (workspace.organization.phone || workspace.organization.email) && (
+                      <div className="text-[10px] text-slate-600">
+                        {[workspace.organization.phone, workspace.organization.email]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </div>
+                    )}
+                  {workspace.organization.gstin && (
+                    <div className="text-[10px]">GSTIN: {workspace.organization.gstin}</div>
+                  )}
+                  <div className="text-[10px]">
+                    {lastReceipt.receiptNo} · {lastReceipt.date}
+                  </div>
+                </div>
+              )}
               <div className="divide-y divide-dashed divide-slate-200 my-2">
                 {lastReceipt.items.map((it, i) => (
                   <div key={i} className="flex justify-between py-1 text-[11px]">
@@ -382,6 +489,11 @@ export const PosView: React.FC<{
                 <div className="flex justify-between"><span>GST</span><span>{formatINR(lastReceipt.tax)}</span></div>
                 <div className="flex justify-between font-bold text-xs"><span>TOTAL ({lastReceipt.mode})</span><span>{formatINR(lastReceipt.total)}</span></div>
               </div>
+              {showBranding && (
+                <div className="mt-2 border-t border-dashed border-slate-300 pt-1.5 text-center text-[9px] text-slate-500">
+                  Powered by <span className="font-semibold text-slate-700">VyaparFlow</span>
+                </div>
+              )}
             </Card>
           )}
         </div>

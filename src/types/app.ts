@@ -19,6 +19,7 @@ export type NavView =
   | 'import-export'
   | 'billing'
   | 'admin'
+  | 'super-admin'
   | 'settings';
 
 export type OrgRole = 'Admin' | 'Accountant' | 'Sales' | 'Staff' | 'Viewer';
@@ -50,10 +51,19 @@ export interface Organization {
   defaultTerms: string;
   signatureName: string;
   invoiceTemplate: string;
-  reminderConfig: { enabled: boolean; offsets: number[]; quietHoursStart: number; quietHoursEnd: number; maxPerMinute: number };
+  reminderConfig: {
+    enabled: boolean;
+    offsets: number[];
+    quietHoursStart: number;
+    quietHoursEnd: number;
+    maxPerMinute: number;
+    sendHourIst?: number;
+    stopOnPayment?: boolean;
+  };
   currenciesConfig: Array<{ code: string; symbol: string; rateToInr: number }>;
   role?: OrgRole;
   allowGatewayPayments?: boolean;
+  showPlatformBranding?: boolean;
 }
 
 export interface Branch {
@@ -106,6 +116,13 @@ export interface OrgIntegrationsInfo {
   zohoApiKeyMasked?: string;
   hasZohoWebhookSecret?: boolean;
   zohoWebhookSecretMasked?: string;
+  payglocalEnabled?: boolean;
+  payglocalMode?: 'sandbox' | 'live';
+  payglocalMerchantId?: string;
+  hasPayglocalApiKey?: boolean;
+  payglocalApiKeyMasked?: string;
+  hasPayglocalWebhookSecret?: boolean;
+  payglocalWebhookSecretMasked?: string;
   emailProvider: 'sandbox' | 'smtp' | 'resend';
   smtpHost?: string;
   smtpPort?: number;
@@ -133,7 +150,7 @@ export interface OrgSubscription {
   currentPeriodStart: string;
   currentPeriodEnd: string;
   autoRenew: boolean;
-  paymentProvider: 'payu' | 'zoho_payments' | 'none';
+  paymentProvider: 'payu' | 'zoho_payments' | 'payglocal' | 'none';
   lastPaymentRef: string;
 }
 
@@ -305,6 +322,27 @@ export interface WorkspaceData {
   role: OrgRole;
   subscription?: OrgSubscription;
   subscriptionInvoices?: SubscriptionInvoiceRecord[];
+  entitlements?: {
+    customBranding: boolean;
+    showPlatformBranding: boolean;
+    planSlug: string;
+    planName: string;
+    features?: Record<string, { enabled: boolean; limit: number; source: string }>;
+    limits?: Record<string, number>;
+  };
+  platform?: {
+    platformName: string;
+    tagline: string;
+    primaryColor: string;
+    defaultCurrency: string;
+    supportEmail: string;
+    supportPhone: string;
+    registrationEnabled: boolean;
+    maintenanceMode: boolean;
+    maintenanceMessage: string;
+    termsUrl: string;
+    privacyUrl: string;
+  };
   integrations?: OrgIntegrationsInfo;
   branches: Branch[];
   warehouses: Warehouse[];
@@ -336,10 +374,13 @@ export interface WorkspaceData {
     partyId: number;
     profileName: string;
     frequency: string;
+    intervalDays?: number;
     nextRunDate: string;
     autoSend: boolean;
     status: 'active' | 'paused';
+    templatePayload?: Record<string, unknown>;
     lastRunAt: string | null;
+    createdAt?: string;
   }>;
   payments: Array<{
     id: number;

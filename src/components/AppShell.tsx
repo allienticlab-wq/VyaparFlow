@@ -1,5 +1,6 @@
 import { Command } from 'cmdk';
 import {
+  AlertTriangle,
   BarChart3,
   Bell,
   Building2,
@@ -12,6 +13,7 @@ import {
   FileSpreadsheet,
   FileText,
   LayoutDashboard,
+  Lock,
   LogOut,
   Mail,
   Menu,
@@ -36,9 +38,11 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall.ts';
-import { logOut } from '../lib/firebase.ts';
+import { isFeatureEnabled, isFeatureGloballyDisabled, VIEW_TO_FEATURE_KEY } from '../lib/features.ts';
+import { authFetch, logOut } from '../lib/firebase.ts';
 import { formatINR } from '../shared/gst.ts';
 import type { NavView, Organization, OrgRole, WorkspaceData } from '../types/app.ts';
+import { PersonalSettingsModal } from './PersonalSettingsModal.tsx';
 import { Button, Modal } from './ui/primitives.tsx';
 
 interface NavGroup {
@@ -82,6 +86,7 @@ const NAV_GROUPS: NavGroup[] = [
       { id: 'import-export', label: 'Import & Backup', icon: Upload },
       { id: 'billing', label: 'Plans & Billing', icon: Sparkles },
       { id: 'admin', label: 'Admin Portal', icon: ShieldCheck },
+      { id: 'super-admin', label: 'Super Admin Console', icon: ShieldCheck },
       { id: 'settings', label: 'Org Settings', icon: Settings },
     ],
   },
@@ -108,6 +113,7 @@ const VIEW_TITLES: Record<NavView, string> = {
   'import-export': 'Bulk Import & Full Backup',
   billing: 'Plans & Commercial Billing',
   admin: 'Admin Portal & API Setup',
+  'super-admin': 'Super Admin Console',
   settings: 'Organization, GSTINs & Team',
 };
 
@@ -132,6 +138,7 @@ const VIEW_TITLES_HI: Record<NavView, string> = {
   'import-export': 'बल्क इम्पोर्ट और बैकअप',
   billing: 'प्लान और बिलिंग',
   admin: 'एडमिन पोर्टल और API',
+  'super-admin': 'सुपर एडमिन कंसोल',
   settings: 'संगठन, GSTIN और टीम',
 };
 
@@ -156,6 +163,7 @@ const NAV_LABELS_HI: Record<NavView, string> = {
   'import-export': 'इम्पोर्ट व बैकअप',
   billing: 'प्लान व बिलिंग',
   admin: 'एडमिन पोर्टल',
+  'super-admin': 'सुपर एडमिन',
   settings: 'सेटिंग्स',
 };
 
@@ -203,14 +211,36 @@ export const AppShell: React.FC<{
 }) => {
   const visibleNavGroups = NAV_GROUPS.map((group) => ({
     ...group,
-    items: group.items.filter((item) => item.id !== 'admin' || isPlatformAdmin),
-  }));
+    items: group.items.filter((item) => {
+      if ((item.id === 'admin' || item.id === 'super-admin') && !isPlatformAdmin) return false;
+      const fKey = VIEW_TO_FEATURE_KEY[item.id];
+      if (fKey && isFeatureGloballyDisabled(workspace, fKey)) return false;
+      return true;
+    }),
+  })).filter((g) => g.items.length > 0);
+  const platformName = workspace?.platform?.platformName?.trim() || 'VyaparFlow GST';
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [iosModalOpen, setIosModalOpen] = useState(false);
+  const [personalSettingsOpen, setPersonalSettingsOpen] = useState(false);
+  const [announcementsList, setAnnouncementsList] = useState<Array<{ id: number; title: string; message: string; severity: string }>>([]);
+  const [dismissedIds, setDismissedIds] = useState<number[]>([]);
   const [lang, setLang] = useState<'en' | 'hi'>(() => (localStorage.getItem('vf-lang') === 'hi' ? 'hi' : 'en'));
+  const impersonationNotice = typeof window !== 'undefined' ? sessionStorage.getItem('vf_impersonation_notice') : null;
+
+  useEffect(() => {
+    if (!workspace?.organization?.id) return;
+    let active = true;
+    authFetch('/api/saas/announcements', { orgId: workspace.organization.id })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { announcements?: Array<{ id: number; title: string; message: string; severity: string }> } | null) => {
+        if (active && d?.announcements) setAnnouncementsList(d.announcements);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [workspace?.organization?.id]);
 
   const toggleLang = () => {
     setLang((prev) => {
@@ -251,10 +281,10 @@ export const AppShell: React.FC<{
             className="flex items-center gap-2.5 text-left cursor-pointer"
           >
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white font-display font-bold text-sm shrink-0">
-              VF
+              {platformName.slice(0, 2).toUpperCase()}
             </div>
-            <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
-              VyaparFlow GST
+            <span className="font-display text-base font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap truncate max-w-[165px]">
+              {platformName}
             </span>
           </button>
           <button
@@ -320,6 +350,11 @@ export const AppShell: React.FC<{
                           {pendingPosCount}
                         </span>
                       )}
+                      {(() => {
+                        const fKey = VIEW_TO_FEATURE_KEY[item.id];
+                        if (!fKey || isFeatureEnabled(workspace, fKey)) return null;
+                        return <Lock className="h-3.5 w-3.5 text-slate-400 shrink-0" />;
+                      })()}
                     </button>
                   );
                 })}
@@ -344,7 +379,19 @@ export const AppShell: React.FC<{
             </div>
           </div>
           <button
-            onClick={() => logOut()}
+            type="button"
+            onClick={() => setPersonalSettingsOpen(true)}
+            title="Personal Settings"
+            aria-label="Personal Settings"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => {
+              sessionStorage.removeItem('vf_impersonation_notice');
+              void logOut();
+            }}
             title="Sign Out"
             aria-label="Sign Out"
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 cursor-pointer"
@@ -593,10 +640,77 @@ export const AppShell: React.FC<{
           </div>
         )}
 
+        {/* Audited Support Access Banner */}
+        {impersonationNotice && (
+          <div className="flex items-center justify-between bg-indigo-600 px-6 py-2 text-xs text-white no-print">
+            <span><strong>Support Mode:</strong> {impersonationNotice}</span>
+            <button
+              onClick={() => {
+                sessionStorage.removeItem('vf_impersonation_notice');
+                void logOut();
+              }}
+              className="font-semibold underline cursor-pointer"
+            >
+              Exit Session
+            </button>
+          </div>
+        )}
+
+        {/* Grace / Expired Subscription Status Banner */}
+        {workspace?.subscription && ['grace_period', 'past_due', 'expired'].includes(workspace.subscription.status) && (
+          <div className="flex items-center justify-between bg-amber-50 px-6 py-2 text-xs text-amber-900 border-b border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-900 no-print">
+            <span>
+              Your subscription status is <strong>{workspace.subscription.status.replace('_', ' ')}</strong>. Renew now to avoid service interruption.
+            </span>
+            <button onClick={() => onNavigate('billing')} className="font-semibold underline cursor-pointer">
+              Manage Billing
+            </button>
+          </div>
+        )}
+
+        {/* Targeted Platform Announcements */}
+        {announcementsList
+          .filter((a) => !dismissedIds.includes(a.id))
+          .slice(0, 1)
+          .map((a) => (
+            <div
+              key={a.id}
+              className={`flex items-center justify-between gap-4 px-6 py-2 text-xs border-b no-print ${
+                a.severity === 'critical'
+                  ? 'bg-red-50 text-red-900 border-red-200 dark:bg-red-950/40 dark:text-red-200 dark:border-red-900'
+                  : a.severity === 'warning'
+                    ? 'bg-amber-50 text-amber-900 border-amber-200 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-900'
+                    : 'bg-indigo-50 text-indigo-900 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-200 dark:border-indigo-900'
+              }`}
+            >
+              <span><strong>{a.title}:</strong> {a.message}</span>
+              <button
+                onClick={() => setDismissedIds((prev) => [...prev, a.id])}
+                className="opacity-70 hover:opacity-100 cursor-pointer"
+                aria-label="Dismiss announcement"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
+
+        {/* Admin Maintenance Mode Banner */}
+        {workspace?.platform?.maintenanceMode && (
+          <div className="flex items-center gap-2.5 bg-amber-100 px-6 py-2.5 text-xs text-amber-950 border-b border-amber-300 dark:bg-amber-950/60 dark:text-amber-100 dark:border-amber-800 no-print">
+            <AlertTriangle className="h-4 w-4 text-amber-700 dark:text-amber-400 shrink-0" />
+            <span>
+              <strong>Maintenance Notice:</strong>{' '}
+              {workspace.platform.maintenanceMessage?.trim() ||
+                'Scheduled platform maintenance is in progress. Some actions may be temporarily limited.'}
+            </span>
+          </div>
+        )}
+
         {/* Main Viewport */}
         <main className="flex-1 p-4 pb-20 sm:p-6 lg:pb-6 max-w-[1440px] w-full mx-auto">
           {children}
         </main>
+        <PersonalSettingsModal open={personalSettingsOpen} onOpenChange={setPersonalSettingsOpen} />
       </div>
 
       {/* Responsive Mobile Bottom Navigation */}

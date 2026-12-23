@@ -21,6 +21,11 @@ export interface PayuCheckoutSession {
     phone: string;
     surl: string;
     furl: string;
+    udf1?: string;
+    udf2?: string;
+    udf3?: string;
+    udf4?: string;
+    udf5?: string;
     hash: string;
   };
 }
@@ -40,7 +45,29 @@ export interface ZohoPaymentSession {
   description: string;
 }
 
-export type PaymentSdkSession = PayuCheckoutSession | ZohoPaymentSession;
+export interface PayglocalCheckoutSession {
+  provider: 'payglocal';
+  mode: 'sandbox' | 'live';
+  isConfigured: boolean;
+  merchantId: string;
+  merchantTxnId: string;
+  gid: string;
+  redirectUrl: string;
+  statusUrl: string;
+  invoiceNumber: string;
+  amount: number;
+  currency: string;
+  customerName: string;
+  customerEmail: string;
+  description: string;
+}
+
+export type PaymentSdkSession =
+  | PayuCheckoutSession
+  | ZohoPaymentSession
+  | PayglocalCheckoutSession;
+
+export type InstantPaymentProvider = PaymentSdkSession['provider'];
 
 declare global {
   interface Window {
@@ -55,6 +82,45 @@ declare global {
       }) => Promise<{ payment_id?: string }>;
       close?: () => void;
     };
+  }
+}
+
+const PROVIDER_LABELS: Record<InstantPaymentProvider, string> = {
+  payu: 'PayU India',
+  zoho_payments: 'Zoho Payments',
+  payglocal: 'PayGlocal',
+};
+
+const PROVIDER_SHORT_LABELS: Record<InstantPaymentProvider, string> = {
+  payu: 'PayU',
+  zoho_payments: 'Zoho',
+  payglocal: 'PayGlocal',
+};
+
+function loadExternalScript(src: string, checkReady: () => boolean, errorMsg: string): Promise<void> {
+  if (checkReady()) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const existing = document.querySelector(`script[src="${src}"]`) as HTMLScriptElement | null;
+    if (existing) {
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener('error', () => reject(new Error(errorMsg)), { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error(errorMsg));
+    document.body.appendChild(script);
+  });
+}
+
+function isSafeHttpsUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
   }
 }
 
@@ -87,8 +153,19 @@ export const PaymentSdkCheckoutModal: React.FC<{
   if (!session) return null;
 
   const isPayu = session.provider === 'payu';
+  const isZoho = session.provider === 'zoho_payments';
+  const isPayglocal = session.provider === 'payglocal';
+
   const amountNum = isPayu ? Number(session.fields.amount) : session.amount;
   const currency = isPayu ? 'INR' : session.currency || 'INR';
+  const providerLabel = PROVIDER_LABELS[session.provider];
+  const providerShort = PROVIDER_SHORT_LABELS[session.provider];
+
+  const referenceLabel = isPayu
+    ? `TXN: ${session.fields.txnid}`
+    : isZoho
+      ? `SESSION: ${session.sessionId.slice(0, 18)}`
+      : `GID: ${session.gid.slice(0, 18)}`;
 
   const completeSdkPayment = async (gatewayRef?: string) => {
     setProcessing(true);
@@ -97,7 +174,9 @@ export const PaymentSdkCheckoutModal: React.FC<{
         gatewayRef ||
         (isPayu
           ? session.fields.txnid
-          : `${session.sessionId}_${method.toUpperCase()}`);
+          : isZoho
+            ? `${session.sessionId}_${method.toUpperCase()}`
+            : `${session.gid}_${method.toUpperCase()}`);
 
       if (clientAuthToken) {
         const resp = await fetch(`/api/client-portal/invoices/${invoiceId}/pay`, {
@@ -163,9 +242,7 @@ export const PaymentSdkCheckoutModal: React.FC<{
         }
       }
 
-      toast.success(
-        `${isPayu ? 'PayU India' : 'Zoho Payments'} payment verified & invoice reconciled!`,
-      );
+      toast.success(`${providerLabel} payment verified & invoice reconciled!`);
       onOpenChange(false);
       onSuccess();
     } catch (err) {
@@ -176,19 +253,14 @@ export const PaymentSdkCheckoutModal: React.FC<{
   };
 
   const launchZohoWidget = async () => {
-    if (isPayu) return;
+    if (!isZoho) return;
     setProcessing(true);
     try {
-      if (!window.ZPayments) {
-        await new Promise<void>((resolve, reject) => {
-          const script = document.createElement('script');
-          script.src = session.widgetScriptUrl;
-          script.async = true;
-          script.onload = () => resolve();
-          script.onerror = () => reject(new Error('Failed to load Zoho Payments SDK'));
-          document.body.appendChild(script);
-        });
-      }
+      await loadExternalScript(
+        session.widgetScriptUrl,
+        () => Boolean(window.ZPayments),
+        'Failed to load Zoho Payments SDK',
+      );
       if (!window.ZPayments) {
         throw new Error('Zoho Payments JS SDK unavailable in this browser environment');
       }
@@ -214,16 +286,16 @@ export const PaymentSdkCheckoutModal: React.FC<{
     <Modal
       open={open}
       onOpenChange={onOpenChange}
-      title={isPayu ? 'PayU India Checkout' : 'Zoho Payments Checkout'}
+      title={`${providerLabel} Checkout`}
       description={`Invoice ${session.invoiceNumber} · ${session.mode === 'live' && session.isConfigured ? 'Verified Merchant Checkout' : 'Instant Checkout Mode'}`}
       maxWidth="max-w-md"
     >
       <div className="space-y-4">
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-800/60">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-slate-500">Payable Amount</span>
-            <span className="font-mono text-xs uppercase text-indigo-600 dark:text-indigo-400">
-              {isPayu ? `TXN: ${session.fields.txnid}` : `SESSION: ${session.sessionId.slice(0, 18)}`}
+            <span className="font-mono text-xs uppercase text-indigo-600 dark:text-indigo-400 truncate">
+              {referenceLabel}
             </span>
           </div>
           <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-white">
@@ -271,13 +343,13 @@ export const PaymentSdkCheckoutModal: React.FC<{
             type="button"
             className="w-full"
             disabled={processing}
-            onClick={() => completeSdkPayment()}
+            onClick={() => void completeSdkPayment()}
           >
             <CheckCircle2 className="h-4 w-4" />
             <span>
               {processing
                 ? 'Verifying Payment...'
-                : `Complete ${isPayu ? 'PayU' : 'Zoho'} Payment (${formatINR(amountNum, currency)})`}
+                : `Complete ${providerShort} Payment (${formatINR(amountNum, currency)})`}
             </span>
           </Button>
 
@@ -292,6 +364,11 @@ export const PaymentSdkCheckoutModal: React.FC<{
               <input type="hidden" name="phone" value={session.fields.phone} />
               <input type="hidden" name="surl" value={session.fields.surl} />
               <input type="hidden" name="furl" value={session.fields.furl} />
+              {session.fields.udf1 && <input type="hidden" name="udf1" value={session.fields.udf1} />}
+              {session.fields.udf2 && <input type="hidden" name="udf2" value={session.fields.udf2} />}
+              {session.fields.udf3 && <input type="hidden" name="udf3" value={session.fields.udf3} />}
+              {session.fields.udf4 && <input type="hidden" name="udf4" value={session.fields.udf4} />}
+              {session.fields.udf5 && <input type="hidden" name="udf5" value={session.fields.udf5} />}
               <input type="hidden" name="hash" value={session.fields.hash} />
               <Button type="submit" variant="outline" className="w-full">
                 <ExternalLink className="h-4 w-4" />
@@ -300,18 +377,34 @@ export const PaymentSdkCheckoutModal: React.FC<{
             </form>
           )}
 
-          {!isPayu && session.mode === 'live' && session.isConfigured && (
+          {isZoho && session.mode === 'live' && session.isConfigured && (
             <Button
               type="button"
               variant="outline"
               className="w-full"
               disabled={processing}
-              onClick={launchZohoWidget}
+              onClick={() => void launchZohoWidget()}
             >
               <CreditCard className="h-4 w-4" />
               <span>Open Live Zoho Payments Widget</span>
             </Button>
           )}
+
+          {isPayglocal &&
+            session.mode === 'live' &&
+            session.isConfigured &&
+            session.redirectUrl &&
+            isSafeHttpsUrl(session.redirectUrl) && (
+              <a
+                href={session.redirectUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <ExternalLink className="h-4 w-4" />
+                <span>Redirect to Live PayGlocal Checkout</span>
+              </a>
+            )}
         </div>
       </div>
     </Modal>

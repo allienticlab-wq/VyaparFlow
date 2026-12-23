@@ -18,6 +18,7 @@ import {
   Printer,
   QrCode,
   Receipt,
+  RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -27,15 +28,18 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/firebase.ts';
 import { downloadPartyLedgerPdf } from '../lib/ledger-pdf.ts';
-import { amountInWordsINR, buildUpiUri, formatINR } from '../shared/gst.ts';
 import {
-  buildLedgerFilename,
-  buildPartyLedgerCsv,
-  buildPartyLedgerStatement,
-} from '../shared/party-ledger.ts';
+  formatLedgerTimestamp,
+  getLedgerPresetRange,
+  triggerPartyLedgerCsvDownload,
+  type LedgerPeriodPreset,
+} from '../lib/portal-ledger.ts';
+import { amountInWordsINR, buildUpiUri, formatINR } from '../shared/gst.ts';
+import { buildPartyLedgerStatement } from '../shared/party-ledger.ts';
 import type { InvoiceRecord, Organization, Party, WorkspaceData } from '../types/app.ts';
 import { InvoicePreviewSheet } from './InvoicePreviewTemplates.tsx';
 import { PaymentSdkCheckoutModal, type PaymentSdkSession } from './PaymentSdkCheckoutModal.tsx';
+import { PortalCheckoutModal } from './PortalCheckoutModal.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 import { Button, Card, Input, Modal, Select, StatusLabel, TABLE_BODY, TABLE_HEAD_ROW, TABLE_ROW } from './ui/primitives.tsx';
 
@@ -139,11 +143,32 @@ const SellerBankUpiCard: React.FC<{
           </div>
         </div>
         {hasUpi && (
-          <div className="md:col-span-4 flex flex-col items-center justify-center text-center border-t md:border-t-0 md:border-l border-slate-100 pt-4 md:pt-0 md:pl-4 dark:border-slate-800">
+          <div className="md:col-span-4 flex flex-col items-center justify-center text-center border-t md:border-t-0 md:border-l border-slate-100 pt-4 md:pt-0 md:pl-4 dark:border-slate-800 space-y-2">
             <QrCodeCanvas value={upiUri} size={118} alt="Scan to pay via UPI" />
-            <div className="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+            <div className="flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
               <QrCode className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-              <span>Scan to pay {formatINR(amount)}</span>
+              <span className="font-mono tabular-nums">Scan to pay {formatINR(amount)}</span>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              <a
+                href={upiUri}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700 transition-colors"
+              >
+                <CreditCard className="h-3.5 w-3.5" />
+                <span>Pay via UPI App</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(amount.toFixed(2));
+                  toast.success(`Copied amount ${formatINR(amount)}`);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                title="Copy exact invoice amount"
+              >
+                <Copy className="h-3 w-3" />
+                <span>Amount</span>
+              </button>
             </div>
           </div>
         )}
@@ -291,10 +316,10 @@ export const PublicSharePage: React.FC<{ token: string }> = ({ token }) => {
     loadDoc();
   }, [token]);
 
-  const handlePayOnline = async (mode: 'upi' | 'bank_transfer' | 'payu' | 'zoho_payments') => {
+  const handlePayOnline = async (mode: 'upi' | 'bank_transfer' | 'payu' | 'zoho_payments' | 'payglocal') => {
     setPaying(true);
     try {
-      if (mode === 'payu' || mode === 'zoho_payments') {
+      if (mode === 'payu' || mode === 'zoho_payments' || mode === 'payglocal') {
         const resp = await fetch(`/api/public/share/${encodeURIComponent(token)}/sdk/initiate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -382,6 +407,9 @@ export const PublicSharePage: React.FC<{ token: string }> = ({ token }) => {
                     <Button size="sm" variant="outline" disabled={paying} onClick={() => handlePayOnline('zoho_payments')}>
                       Zoho Payments
                     </Button>
+                    <Button size="sm" variant="outline" disabled={paying} onClick={() => handlePayOnline('payglocal')}>
+                      PayGlocal
+                    </Button>
                   </>
                 )}
                 <Button size="sm" variant={data.organization.allowGatewayPayments ? 'outline' : 'primary'} disabled={paying} onClick={() => handlePayOnline('upi')}>
@@ -437,6 +465,18 @@ export const PublicSharePage: React.FC<{ token: string }> = ({ token }) => {
             items: data.invoice.items,
           }}
         />
+
+        {data.organization.showPlatformBranding && (
+          <div className="pt-2 text-center text-[11px] text-slate-400 dark:text-slate-500 no-print">
+            Invoicing &amp; payments powered by{' '}
+            <a
+              href="/?utm_source=shared_invoice"
+              className="font-semibold text-slate-600 hover:text-indigo-600 hover:underline dark:text-slate-300 dark:hover:text-indigo-400"
+            >
+              VyaparFlow
+            </a>
+          </div>
+        )}
       </div>
 
       <PaymentSdkCheckoutModal
@@ -494,12 +534,18 @@ const CustomerPortalWorkspace: React.FC<{
   const [receiptPayment, setReceiptPayment] = useState<WorkspaceData['payments'][0] | null>(null);
   const [stmtDateFrom, setStmtDateFrom] = useState('');
   const [stmtDateTo, setStmtDateTo] = useState('');
+  const [stmtPreset, setStmtPreset] = useState<LedgerPeriodPreset>('all');
   const [exportingStmtPdf, setExportingStmtPdf] = useState(false);
+  const [exportingStmtCsv, setExportingStmtCsv] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [commentsByQuote, setCommentsByQuote] = useState<Record<number, string>>({});
   const [busyQuoteId, setBusyQuoteId] = useState<number | null>(null);
 
   const [payingInvoiceId, setPayingInvoiceId] = useState<number | null>(null);
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [checkoutInvoiceId, setCheckoutInvoiceId] = useState<number | null>(null);
   const [sdkModalOpen, setSdkModalOpen] = useState(false);
   const [sdkSession, setSdkSession] = useState<PaymentSdkSession | null>(null);
   const [sdkInvoiceId, setSdkInvoiceId] = useState<number>(0);
@@ -509,8 +555,12 @@ const CustomerPortalWorkspace: React.FC<{
     : `/api/public/portal/${encodeURIComponent(portalToken)}`;
 
   const loadPortal = useCallback(
-    async (codeToUse?: string) => {
-      setLoading(true);
+    async (codeToUse?: string, opts?: { silent?: boolean }): Promise<PortalPayload | null> => {
+      if (opts?.silent) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
       setError('');
       try {
         const headers: Record<string, string> = {};
@@ -522,7 +572,7 @@ const CustomerPortalWorkspace: React.FC<{
         }
 
         const endpoint = isAuthenticatedMode ? `${apiBase}/me` : apiBase;
-        const resp = await fetch(endpoint, { headers });
+        const resp = await fetch(endpoint, { headers, cache: 'no-store' });
         const payload = (await resp.json()) as Partial<PortalPayload> & {
           error?: string;
           requiresPasscode?: boolean;
@@ -532,7 +582,7 @@ const CustomerPortalWorkspace: React.FC<{
           if (isAuthenticatedMode) {
             toast.error(payload.error || 'Session expired. Please sign in again.');
             onSignOut?.();
-            return;
+            return null;
           }
           if (payload.requiresPasscode) {
             setRequiresPasscode(true);
@@ -540,23 +590,28 @@ const CustomerPortalWorkspace: React.FC<{
               setError(payload.error || 'Incorrect passcode.');
             }
             setData(null);
-            return;
+            return null;
           }
         }
         if (!resp.ok) {
           setRequiresPasscode(false);
           setError(payload.error || 'Customer portal is unavailable.');
           setData(null);
-          return;
+          return null;
         }
 
         setRequiresPasscode(false);
         if (!isAuthenticatedMode && codeToUse !== undefined) setActivePasscode(codeToUse);
-        setData(payload as PortalPayload);
+        const typed = payload as PortalPayload;
+        setData(typed);
+        setLastSyncedAt(new Date());
+        return typed;
       } catch {
         setError('Unable to reach server. Please check your connection and retry.');
+        return null;
       } finally {
         setLoading(false);
+        setRefreshing(false);
       }
     },
     [apiBase, isAuthenticatedMode, clientAuthToken, activePasscode, onSignOut],
@@ -605,35 +660,56 @@ const CustomerPortalWorkspace: React.FC<{
     }
   };
 
-  const handlePayInvoice = async (inv: InvoiceRecord, mode: 'payu' | 'zoho_payments' | 'upi' | 'bank_transfer') => {
+  const openCheckout = (inv?: InvoiceRecord) => {
+    setCheckoutInvoiceId(inv?.id ?? null);
+    setCheckoutOpen(true);
+  };
+
+  const handleLaunchGateway = async (inv: InvoiceRecord, provider: 'payu' | 'zoho_payments' | 'payglocal') => {
     setPayingInvoiceId(inv.id);
     try {
-      if (mode === 'payu' || mode === 'zoho_payments') {
-        const resp = await fetch(`${apiBase}/invoices/${inv.id}/sdk/initiate`, {
-          method: 'POST',
-          headers: portalHeaders(true),
-          body: JSON.stringify({ provider: mode }),
-        });
-        const sessionData = await resp.json();
-        if (!resp.ok) throw new Error(sessionData.error || 'Could not start payment checkout');
-        setSdkInvoiceId(inv.id);
-        setSdkSession(sessionData as PaymentSdkSession);
-        setSdkModalOpen(true);
-        return;
-      }
+      const resp = await fetch(`${apiBase}/invoices/${inv.id}/sdk/initiate`, {
+        method: 'POST',
+        headers: portalHeaders(true),
+        body: JSON.stringify({ provider }),
+      });
+      const sessionData = await resp.json();
+      if (!resp.ok) throw new Error(sessionData.error || 'Could not start payment checkout');
+      setCheckoutOpen(false);
+      setSdkInvoiceId(inv.id);
+      setSdkSession(sessionData as PaymentSdkSession);
+      setSdkModalOpen(true);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Payment error');
+    } finally {
+      setPayingInvoiceId(null);
+    }
+  };
 
+  const handleSubmitDirectPayment = async (
+    inv: InvoiceRecord,
+    mode: 'upi' | 'bank_transfer',
+    gatewayRef: string,
+  ): Promise<WorkspaceData['payments'][0] | null> => {
+    setPayingInvoiceId(inv.id);
+    try {
       const resp = await fetch(`${apiBase}/invoices/${inv.id}/pay`, {
         method: 'POST',
         headers: portalHeaders(true),
-        body: JSON.stringify({ mode }),
+        body: JSON.stringify({ mode, gatewayRef: gatewayRef || undefined }),
       });
-      const resBody = (await resp.json()) as { error?: string };
+      const resBody = (await resp.json()) as {
+        error?: string;
+        payment?: WorkspaceData['payments'][0];
+      };
       if (!resp.ok) throw new Error(resBody.error || 'Payment verification failed');
       toast.success(`Payment verified for ${inv.invoiceNumber}`);
       setPreviewInvoice(null);
-      await loadPortal();
+      await loadPortal(undefined, { silent: true });
+      return resBody.payment ?? null;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Payment error');
+      return null;
     } finally {
       setPayingInvoiceId(null);
     }
@@ -689,24 +765,52 @@ const CustomerPortalWorkspace: React.FC<{
     });
   }, [data, stmtDateFrom, stmtDateTo]);
 
-  const exportStatementCsv = () => {
-    if (!statementData) return;
-    const csv = buildPartyLedgerCsv(statementData);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = buildLedgerFilename(statementData.party, statementData.dateFrom, statementData.dateTo, 'csv');
-    a.click();
-    URL.revokeObjectURL(url);
+  const applyPreset = (preset: Exclude<LedgerPeriodPreset, 'custom'>) => {
+    const range = getLedgerPresetRange(preset);
+    setStmtPreset(preset);
+    setStmtDateFrom(range.from);
+    setStmtDateTo(range.to);
+  };
+
+  const fetchFreshStatement = async () => {
+    const fresh = (await loadPortal(undefined, { silent: true })) ?? data;
+    if (!fresh) return null;
+    return {
+      org: fresh.organization,
+      statement: buildPartyLedgerStatement({
+        party: fresh.party,
+        invoices: fresh.invoices,
+        payments: fresh.payments,
+        creditDebitNotes: fresh.creditDebitNotes,
+        dateFrom: stmtDateFrom,
+        dateTo: stmtDateTo,
+      }),
+    };
+  };
+
+  const exportStatementCsv = async () => {
+    if (!data) return;
+    setExportingStmtCsv(true);
+    try {
+      const live = await fetchFreshStatement();
+      if (!live) return;
+      const filename = triggerPartyLedgerCsvDownload(live.statement);
+      toast.success(`Downloaded live ledger CSV (${filename})`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to export CSV ledger');
+    } finally {
+      setExportingStmtCsv(false);
+    }
   };
 
   const exportStatementPdf = async () => {
-    if (!data || !statementData) return;
+    if (!data) return;
     setExportingStmtPdf(true);
     try {
-      const filename = await downloadPartyLedgerPdf(data.organization, statementData);
-      toast.success(`Downloaded ${filename}`);
+      const live = await fetchFreshStatement();
+      if (!live) return;
+      const filename = await downloadPartyLedgerPdf(live.org, live.statement);
+      toast.success(`Downloaded live ledger PDF (${filename})`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to export PDF statement');
     } finally {
@@ -792,6 +896,9 @@ const CustomerPortalWorkspace: React.FC<{
     .filter((p) => p.status === 'completed')
     .reduce((s, p) => s + p.amount, 0);
   const totalOutstanding = activeInvoices.reduce((s, i) => s + i.balanceDue, 0);
+  const unpaidInvoices = activeInvoices
+    .filter((i) => i.balanceDue > 0)
+    .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
   const openQuotesCount = data.quotes.filter((q) => q.status === 'sent').length;
 
   const filteredInvoices = data.invoices.filter((inv) => {
@@ -864,17 +971,23 @@ const CustomerPortalWorkspace: React.FC<{
                 {formatINR(totalOutstanding)}
               </div>
             </div>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                setActiveTab('statement');
-                setTimeout(() => window.print(), 100);
-              }}
-            >
-              <Printer className="h-3.5 w-3.5" />
-              <span>Print Statement</span>
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {totalOutstanding > 0 && unpaidInvoices.length > 0 && (
+                <Button size="sm" onClick={() => openCheckout(unpaidInvoices[0])}>
+                  <CreditCard className="h-3.5 w-3.5" />
+                  <span>Pay Balance</span>
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={exportingStmtPdf}
+                onClick={() => void exportStatementPdf()}
+              >
+                <FileDown className="h-3.5 w-3.5" />
+                <span>{exportingStmtPdf ? 'Exporting...' : 'Download Ledger'}</span>
+              </Button>
+            </div>
             {onSignOut && (
               <Button size="sm" variant="ghost" onClick={onSignOut}>
                 <LogOut className="h-3.5 w-3.5" />
@@ -1047,13 +1160,10 @@ const CustomerPortalWorkspace: React.FC<{
                               <Button
                                 size="sm"
                                 disabled={payingInvoiceId === inv.id}
-                                onClick={() =>
-                                  data.organization.allowGatewayPayments
-                                    ? handlePayInvoice(inv, 'payu')
-                                    : openInvoicePreview(inv)
-                                }
+                                onClick={() => openCheckout(inv)}
                               >
-                                {data.organization.allowGatewayPayments ? 'Pay Now' : 'Pay via UPI / Bank'}
+                                <CreditCard className="h-3.5 w-3.5" />
+                                <span>Pay Now</span>
                               </Button>
                             )}
                           </div>
@@ -1279,39 +1389,122 @@ const CustomerPortalWorkspace: React.FC<{
         {activeTab === 'statement' && statementData && (
           <Card className="overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4 dark:border-slate-800">
-              <div>
-                <h2 className="font-display text-sm font-semibold">Customer Account Statement</h2>
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <h2 className="font-display text-sm font-semibold">Real-Time Account Ledger</h2>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    Live · {formatLedgerTimestamp(lastSyncedAt)}
+                  </span>
+                </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Chronological ledger of invoices, credit/debit notes, and settled payments.
+                  Chronological ledger auto-synced with invoices, credit/debit notes, and settled payments. Downloads always fetch the latest data.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 no-print">
-                <Input
-                  type="date"
-                  value={stmtDateFrom}
-                  onChange={(e) => setStmtDateFrom(e.target.value)}
-                  className="h-8 w-36 text-xs"
-                  aria-label="Statement start date"
-                />
-                <Input
-                  type="date"
-                  value={stmtDateTo}
-                  onChange={(e) => setStmtDateTo(e.target.value)}
-                  className="h-8 w-36 text-xs"
-                  aria-label="Statement end date"
-                />
-                <Button size="sm" variant="outline" onClick={exportStatementCsv}>
-                  <Download className="h-3.5 w-3.5" />
-                  <span>Export CSV</span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={refreshing}
+                  onClick={() => void loadPortal(undefined, { silent: true })}
+                  title="Sync latest transactions"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  <span>{refreshing ? 'Syncing...' : 'Refresh'}</span>
                 </Button>
-                <Button size="sm" disabled={exportingStmtPdf} onClick={exportStatementPdf}>
+                <Button size="sm" variant="outline" disabled={exportingStmtCsv} onClick={() => void exportStatementCsv()}>
+                  <Download className="h-3.5 w-3.5" />
+                  <span>{exportingStmtCsv ? 'Exporting...' : 'CSV Ledger'}</span>
+                </Button>
+                <Button size="sm" disabled={exportingStmtPdf} onClick={() => void exportStatementPdf()}>
                   <FileDown className="h-3.5 w-3.5" />
-                  <span>{exportingStmtPdf ? 'Exporting...' : 'Download PDF'}</span>
+                  <span>{exportingStmtPdf ? 'Generating...' : 'PDF Ledger'}</span>
                 </Button>
                 <Button size="sm" variant="outline" onClick={() => window.print()}>
                   <Printer className="h-3.5 w-3.5" />
                   <span>Print</span>
                 </Button>
+              </div>
+            </div>
+
+            {/* Period Presets & Date Range */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/60 px-5 py-3 dark:border-slate-800 dark:bg-slate-900/50 no-print">
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    { id: 'all', label: 'All Time' },
+                    { id: 'fy', label: 'This FY' },
+                    { id: 'month', label: 'This Month' },
+                    { id: '30d', label: 'Last 30d' },
+                    { id: '90d', label: 'Last 90d' },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyPreset(p.id)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                      stmtPreset === p.id
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  type="date"
+                  value={stmtDateFrom}
+                  onChange={(e) => {
+                    setStmtPreset('custom');
+                    setStmtDateFrom(e.target.value);
+                  }}
+                  className="h-8 w-36 text-xs"
+                  aria-label="Statement start date"
+                />
+                <span className="text-xs text-slate-400">to</span>
+                <Input
+                  type="date"
+                  value={stmtDateTo}
+                  onChange={(e) => {
+                    setStmtPreset('custom');
+                    setStmtDateTo(e.target.value);
+                  }}
+                  className="h-8 w-36 text-xs"
+                  aria-label="Statement end date"
+                />
+              </div>
+            </div>
+
+            {/* Live Ledger Totals Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-100 border-b border-slate-100 dark:divide-slate-800 dark:border-slate-800">
+              <div className="px-5 py-3">
+                <div className="text-[11px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Opening Balance</div>
+                <div className="mt-0.5 font-mono tabular-nums text-sm font-semibold text-slate-900 dark:text-white">
+                  {formatINR(Math.abs(statementData.openingBalance))}{' '}
+                  {statementData.openingBalance > 0 ? 'Dr' : statementData.openingBalance < 0 ? 'Cr' : ''}
+                </div>
+              </div>
+              <div className="px-5 py-3">
+                <div className="text-[11px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Total Debits (Billed)</div>
+                <div className="mt-0.5 font-mono tabular-nums text-sm font-semibold text-slate-900 dark:text-white">
+                  {formatINR(statementData.totalDebits)}
+                </div>
+              </div>
+              <div className="px-5 py-3">
+                <div className="text-[11px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Total Credits (Paid)</div>
+                <div className="mt-0.5 font-mono tabular-nums text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                  {formatINR(statementData.totalCredits)}
+                </div>
+              </div>
+              <div className="px-5 py-3">
+                <div className="text-[11px] uppercase tracking-wide text-slate-500 dark:text-slate-400">Closing Balance</div>
+                <div className="mt-0.5 font-mono tabular-nums text-sm font-bold text-indigo-600 dark:text-indigo-400">
+                  {formatINR(Math.abs(statementData.closingBalance))}{' '}
+                  {statementData.closingBalance > 0 ? 'Dr' : statementData.closingBalance < 0 ? 'Cr' : ''}
+                </div>
               </div>
             </div>
             <div className="overflow-x-auto">
@@ -1350,6 +1543,18 @@ const CustomerPortalWorkspace: React.FC<{
             </div>
           </Card>
         )}
+
+        {data.organization.showPlatformBranding && (
+          <div className="pt-4 pb-2 text-center text-[11px] text-slate-400 dark:text-slate-500 no-print">
+            Customer portal powered by{' '}
+            <a
+              href="/?utm_source=customer_portal"
+              className="font-semibold text-slate-600 hover:text-indigo-600 hover:underline dark:text-slate-300 dark:hover:text-indigo-400"
+            >
+              VyaparFlow
+            </a>
+          </div>
+        )}
       </main>
 
       {/* Invoice Full Preview & Payment Modal */}
@@ -1374,43 +1579,17 @@ const CustomerPortalWorkspace: React.FC<{
                   <span>Print / Save PDF</span>
                 </Button>
                 {previewInvoice.balanceDue > 0 && previewInvoice.status !== 'void' && (
-                  <>
-                    {Boolean(data.organization.allowGatewayPayments) && (
-                      <>
-                        <Button
-                          size="sm"
-                          disabled={payingInvoiceId === previewInvoice.id}
-                          onClick={() => handlePayInvoice(previewInvoice, 'payu')}
-                        >
-                          Pay via PayU
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={payingInvoiceId === previewInvoice.id}
-                          onClick={() => handlePayInvoice(previewInvoice, 'zoho_payments')}
-                        >
-                          Zoho Payments
-                        </Button>
-                      </>
-                    )}
-                    <Button
-                      size="sm"
-                      variant={data.organization.allowGatewayPayments ? 'outline' : 'primary'}
-                      disabled={payingInvoiceId === previewInvoice.id}
-                      onClick={() => handlePayInvoice(previewInvoice, 'upi')}
-                    >
-                      Confirm UPI Payment
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={payingInvoiceId === previewInvoice.id}
-                      onClick={() => handlePayInvoice(previewInvoice, 'bank_transfer')}
-                    >
-                      Bank Transfer Paid
-                    </Button>
-                  </>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      const inv = previewInvoice;
+                      setPreviewInvoice(null);
+                      openCheckout(inv);
+                    }}
+                  >
+                    <CreditCard className="h-3.5 w-3.5" />
+                    <span>Proceed to Checkout</span>
+                  </Button>
                 )}
               </div>
             </div>
@@ -1536,6 +1715,22 @@ const CustomerPortalWorkspace: React.FC<{
         )}
       </Modal>
 
+      {/* Streamlined Checkout Screen */}
+      <PortalCheckoutModal
+        open={checkoutOpen}
+        onOpenChange={setCheckoutOpen}
+        org={data.organization}
+        unpaidInvoices={unpaidInvoices}
+        initialInvoiceId={checkoutInvoiceId}
+        onSubmitDirectPayment={handleSubmitDirectPayment}
+        onLaunchGateway={handleLaunchGateway}
+        onOpenInvoicePreview={(inv) => void openInvoicePreview(inv)}
+        onViewReceipt={(pay) => setReceiptPayment(pay)}
+        onDownloadLedgerPdf={exportStatementPdf}
+        busyInvoiceId={payingInvoiceId}
+        exportingLedgerPdf={exportingStmtPdf}
+      />
+
       {/* PayU / Zoho Payments Checkout Modal */}
       <PaymentSdkCheckoutModal
         open={sdkModalOpen}
@@ -1547,7 +1742,7 @@ const CustomerPortalWorkspace: React.FC<{
         publicPasscode={!isAuthenticatedMode ? activePasscode : undefined}
         onSuccess={() => {
           setPreviewInvoice(null);
-          loadPortal();
+          void loadPortal(undefined, { silent: true });
         }}
       />
     </div>

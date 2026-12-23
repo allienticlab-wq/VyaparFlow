@@ -48,6 +48,8 @@ export interface SessionTokenPayload {
   userId: number;
   email: string;
   name: string;
+  sid?: string;
+  impersonatedBy?: number;
   exp: number;
 }
 
