@@ -20,15 +20,23 @@ export async function getPlatformAdminOrgId(): Promise<number | null> {
     .where(eq(users.isPlatformAdmin, true))
     .orderBy(users.id)
     .limit(1);
-  if (admins.length === 0) return null;
 
-  const orgs = await db
+  if (admins.length > 0) {
+    const orgs = await db
+      .select({ id: organizations.id })
+      .from(organizations)
+      .where(eq(organizations.ownerUserId, admins[0]!.id))
+      .orderBy(organizations.id)
+      .limit(1);
+    if (orgs[0]?.id) return orgs[0].id;
+  }
+
+  const fallbackOrgs = await db
     .select({ id: organizations.id })
     .from(organizations)
-    .where(eq(organizations.ownerUserId, admins[0]!.id))
     .orderBy(organizations.id)
     .limit(1);
-  return orgs[0]?.id ?? null;
+  return fallbackOrgs[0]?.id ?? null;
 }
 
 export async function sendPlatformEmail(params: {

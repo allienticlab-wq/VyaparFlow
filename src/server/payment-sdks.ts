@@ -121,6 +121,62 @@ export function isInstantGatewayMode(raw: unknown): raw is InstantGatewayProvide
   return raw === 'payu' || raw === 'zoho_payments' || raw === 'payglocal';
 }
 
+export function cleanEnvValue(value: string | undefined): string {
+  if (!value) return '';
+  let trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export type EmailProviderId = 'sandbox' | 'smtp' | 'resend' | 'zoho_cpaas';
+
+export function resolveServerSmtpEnv(env: Record<string, string | undefined> = process.env) {
+  const host = cleanEnvValue(env['ZOHO_CPAAS_SMTP_HOST']) || cleanEnvValue(env['SMTP_HOST']);
+  const rawPort = Number(cleanEnvValue(env['ZOHO_CPAAS_SMTP_PORT']) || cleanEnvValue(env['SMTP_PORT']) || 587);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 587;
+  const rawUser = cleanEnvValue(env['ZOHO_CPAAS_SMTP_USER']) || cleanEnvValue(env['SMTP_USER']);
+  const user = rawUser || (/zeptomail|cpaas/i.test(host) ? 'emailapikey' : '');
+  const pass = cleanEnvValue(env['ZOHO_CPAAS_SMTP_PASS']) || cleanEnvValue(env['SMTP_PASS']);
+  const from =
+    cleanEnvValue(env['ZOHO_CPAAS_SMTP_FROM']) ||
+    cleanEnvValue(env['SMTP_FROM']) ||
+    cleanEnvValue(env['ZOHO_CPAAS_FROM_EMAIL']);
+  return { host, port, user, pass, from, configured: Boolean(host && user && pass) };
+}
+
+export function resolveEffectiveEmailProvider(input: {
+  orgProvider?: string | null;
+  platformProvider?: string | null;
+  envProvider?: string | null;
+  hasSmtpCreds: boolean;
+  hasZohoApiCreds: boolean;
+  hasResendCreds: boolean;
+}): EmailProviderId {
+  const isKnown = (v: unknown): v is 'smtp' | 'resend' | 'zoho_cpaas' =>
+    v === 'smtp' || v === 'resend' || v === 'zoho_cpaas';
+  const hasCreds = (p: 'smtp' | 'resend' | 'zoho_cpaas') =>
+    p === 'smtp' ? input.hasSmtpCreds : p === 'zoho_cpaas' ? input.hasZohoApiCreds : input.hasResendCreds;
+
+  const orgCandidate = input.orgProvider?.trim().toLowerCase();
+  if (isKnown(orgCandidate) && hasCreds(orgCandidate)) return orgCandidate;
+
+  const platformCandidate = input.platformProvider?.trim().toLowerCase();
+  if (isKnown(platformCandidate) && hasCreds(platformCandidate)) return platformCandidate;
+
+  const envCandidate = cleanEnvValue(input.envProvider ?? undefined).toLowerCase();
+  if (isKnown(envCandidate) && hasCreds(envCandidate)) return envCandidate;
+
+  if (input.hasSmtpCreds) return 'smtp';
+  if (input.hasZohoApiCreds) return 'zoho_cpaas';
+  if (input.hasResendCreds) return 'resend';
+  return 'sandbox';
+}
+
 export async function getResolvedOrgIntegrations(orgId: number): Promise<ResolvedOrgIntegrations> {
   const [[row], [pRow]] = await Promise.all([
     db.select().from(orgIntegrations).where(eq(orgIntegrations.orgId, orgId)),
@@ -158,52 +214,61 @@ export async function getResolvedOrgIntegrations(orgId: number): Promise<Resolve
     process.env['PAYGLOCAL_WEBHOOK_SECRET'] ||
     '';
 
-  const smtpHost = row?.smtpHost || pRow?.smtpHost || process.env['SMTP_HOST'] || '';
-  const smtpPort = row?.smtpPort || pRow?.smtpPort || Number(process.env['SMTP_PORT'] || 587);
-  const smtpUser = row?.smtpUser || pRow?.smtpUser || process.env['SMTP_USER'] || '';
+  const envSmtp = resolveServerSmtpEnv(process.env);
+  const orgHasSmtpHost = Boolean(row?.smtpHost?.trim());
+  const platformHasSmtpHost = Boolean(pRow?.smtpHost?.trim());
+
+  const smtpHost = row?.smtpHost?.trim() || pRow?.smtpHost?.trim() || envSmtp.host || '';
+  const smtpPort = orgHasSmtpHost
+    ? row?.smtpPort || 587
+    : platformHasSmtpHost
+      ? pRow?.smtpPort || 587
+      : envSmtp.port;
+  const rawSmtpUser = row?.smtpUser?.trim() || pRow?.smtpUser?.trim() || envSmtp.user || '';
+  const smtpUser = rawSmtpUser || (/zeptomail|cpaas/i.test(smtpHost) ? 'emailapikey' : '');
   const smtpPass =
     decryptSecret(row?.smtpPassEnc || '') ||
     decryptSecret(pRow?.smtpPassEnc || '') ||
-    process.env['SMTP_PASS'] ||
+    envSmtp.pass ||
     '';
-  const smtpFrom = row?.smtpFrom || pRow?.smtpFrom || process.env['SMTP_FROM'] || '';
+  const smtpFrom = row?.smtpFrom?.trim() || pRow?.smtpFrom?.trim() || envSmtp.from || '';
   const resendApiKey =
     decryptSecret(row?.resendApiKeyEnc || '') ||
     decryptSecret(pRow?.resendApiKeyEnc || '') ||
-    process.env['RESEND_API_KEY'] ||
+    cleanEnvValue(process.env['RESEND_API_KEY']) ||
     '';
 
   const zohoCpaasRegion = normalizeZohoCpaasRegion(
     row?.zohoCpaasApiKeyEnc || row?.zohoCpaasFromEmail
       ? row?.zohoCpaasRegion
-      : pRow?.zohoCpaasRegion || process.env['ZOHO_CPAAS_REGION'] || 'in',
+      : pRow?.zohoCpaasRegion || cleanEnvValue(process.env['ZOHO_CPAAS_REGION']) || 'in',
   );
   const zohoCpaasApiKey =
     decryptSecret(row?.zohoCpaasApiKeyEnc || '') ||
     decryptSecret(pRow?.zohoCpaasApiKeyEnc || '') ||
-    process.env['ZOHO_CPAAS_API_KEY'] ||
+    cleanEnvValue(process.env['ZOHO_CPAAS_API_KEY']) ||
     '';
   const zohoCpaasFromEmail =
-    row?.zohoCpaasFromEmail || pRow?.zohoCpaasFromEmail || process.env['ZOHO_CPAAS_FROM_EMAIL'] || smtpFrom || '';
+    row?.zohoCpaasFromEmail?.trim() ||
+    pRow?.zohoCpaasFromEmail?.trim() ||
+    cleanEnvValue(process.env['ZOHO_CPAAS_FROM_EMAIL']) ||
+    smtpFrom ||
+    '';
   const zohoCpaasFromName =
-    row?.zohoCpaasFromName || pRow?.zohoCpaasFromName || process.env['ZOHO_CPAAS_FROM_NAME'] || pRow?.platformName || 'VyaparFlow GST';
+    row?.zohoCpaasFromName?.trim() ||
+    pRow?.zohoCpaasFromName?.trim() ||
+    cleanEnvValue(process.env['ZOHO_CPAAS_FROM_NAME']) ||
+    pRow?.platformName ||
+    'VyaparFlow GST';
 
-  const explicitOrgProvider = row?.emailProvider;
-  const explicitPlatformProvider = pRow?.emailProvider;
-  const isKnownProvider = (v: unknown): v is 'smtp' | 'resend' | 'zoho_cpaas' =>
-    v === 'smtp' || v === 'resend' || v === 'zoho_cpaas';
-
-  const resolvedEmailProvider: 'sandbox' | 'smtp' | 'resend' | 'zoho_cpaas' = isKnownProvider(explicitOrgProvider)
-    ? explicitOrgProvider
-    : isKnownProvider(explicitPlatformProvider)
-      ? explicitPlatformProvider
-      : zohoCpaasApiKey && zohoCpaasFromEmail
-        ? 'zoho_cpaas'
-        : resendApiKey
-          ? 'resend'
-          : smtpHost && smtpUser && smtpPass
-            ? 'smtp'
-            : 'sandbox';
+  const resolvedEmailProvider = resolveEffectiveEmailProvider({
+    orgProvider: row?.emailProvider,
+    platformProvider: pRow?.emailProvider,
+    envProvider: process.env['EMAIL_PROVIDER'],
+    hasSmtpCreds: Boolean(smtpHost && smtpUser && smtpPass),
+    hasZohoApiCreds: Boolean(zohoCpaasApiKey && zohoCpaasFromEmail),
+    hasResendCreds: Boolean(resendApiKey),
+  });
 
   const irpClientId = row?.irpClientId || process.env['IRP_CLIENT_ID'] || '';
   const irpClientSecret = decryptSecret(row?.irpClientSecretEnc || '') || process.env['IRP_CLIENT_SECRET'] || '';

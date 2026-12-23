@@ -32,6 +32,27 @@ function sanitizeHeader(val: string): string {
   return val.replace(/[\r\n]+/g, ' ').trim();
 }
 
+export function extractEmailAddress(raw: string): string {
+  const cleaned = sanitizeHeader(raw);
+  if (!cleaned) return '';
+  const angleMatch = cleaned.match(/<([^<>]+)>/);
+  const candidate = (angleMatch ? angleMatch[1] : cleaned).trim();
+  return candidate.includes('@') ? candidate : '';
+}
+
+export function formatSmtpFromHeader(rawFrom: string, fallbackName: string): string {
+  const cleaned = sanitizeHeader(rawFrom);
+  const safeFallbackName = sanitizeHeader(fallbackName || 'VyaparFlow GST').replace(/"/g, '');
+  if (!cleaned) return `"${safeFallbackName}" <billing@vyaparflow.allienticlab.in>`;
+  const angleMatch = cleaned.match(/^([^<]*)<([^<>]+)>$/);
+  if (angleMatch) {
+    const name = angleMatch[1].trim().replace(/^"|"$/g, '').replace(/"/g, '') || safeFallbackName;
+    const email = angleMatch[2].trim();
+    return `"${name}" <${email}>`;
+  }
+  return `"${safeFallbackName}" <${cleaned}>`;
+}
+
 function getAppBaseUrl(): string {
   return process.env['APP_URL'] && process.env['APP_URL'] !== 'MY_APP_URL'
     ? process.env['APP_URL'].replace(/\/$/, '')
@@ -87,15 +108,51 @@ export async function dispatchEmail(params: {
   const smtpUser = integrations.smtpUser;
   const smtpPass = integrations.smtpPass;
   const smtpPort = integrations.smtpPort || 587;
-  const smtpFrom = integrations.smtpFrom || 'billing@vyaparflow.allienticlab.in';
+  const rawFrom =
+    integrations.smtpFrom ||
+    integrations.zohoCpaasFromEmail ||
+    (smtpUser.includes('@') ? smtpUser : '') ||
+    'billing@vyaparflow.allienticlab.in';
+  const smtpFromHeader = formatSmtpFromHeader(rawFrom, safeSenderName);
+  const smtpFromEmail = extractEmailAddress(rawFrom) || 'billing@vyaparflow.allienticlab.in';
+
+  const hasSmtp = Boolean(smtpHost && smtpUser && smtpPass);
+  const hasZohoApi = Boolean(integrations.zohoCpaasApiKey);
+  const hasResend = Boolean(resendKey);
 
   try {
-    if (integrations.emailProvider === 'zoho_cpaas' && integrations.zohoCpaasApiKey) {
+    if (integrations.emailProvider === 'smtp' && hasSmtp) {
+      provider = 'smtp';
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        requireTLS: smtpPort !== 465,
+        connectionTimeout: 15_000,
+        greetingTimeout: 15_000,
+        socketTimeout: 20_000,
+        auth: {
+          user: smtpUser,
+          pass: smtpPass,
+        },
+      });
+      const info = await transporter.sendMail({
+        from: smtpFromHeader,
+        to: safeRecipient,
+        cc: safeCc || undefined,
+        bcc: safeBcc || undefined,
+        replyTo: safeReplyTo || undefined,
+        subject: safeSubject,
+        html: wrappedHtml,
+      });
+      providerMessageId = info.messageId || providerMessageId;
+      status = 'sent';
+    } else if (integrations.emailProvider === 'zoho_cpaas' && hasZohoApi) {
       provider = 'zoho_cpaas';
       const result = await sendZohoCpaasEmail({
         region: integrations.zohoCpaasRegion,
         apiKey: integrations.zohoCpaasApiKey,
-        fromEmail: integrations.zohoCpaasFromEmail || smtpFrom,
+        fromEmail: integrations.zohoCpaasFromEmail || smtpFromEmail,
         fromName: params.senderName || integrations.zohoCpaasFromName || 'VyaparFlow GST',
         to: safeRecipient,
         cc: safeCc || undefined,
@@ -110,7 +167,7 @@ export async function dispatchEmail(params: {
       }
       providerMessageId = result.messageId || providerMessageId;
       status = 'sent';
-    } else if (integrations.emailProvider === 'resend' && resendKey) {
+    } else if (integrations.emailProvider === 'resend' && hasResend) {
       provider = 'resend';
       const resp = await fetch('https://api.resend.com/emails', {
         method: 'POST',
@@ -119,7 +176,7 @@ export async function dispatchEmail(params: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          from: smtpFrom,
+          from: smtpFromEmail,
           to: [safeRecipient],
           cc: safeCc ? safeCc.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
           bcc: safeBcc ? safeBcc.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
@@ -135,19 +192,23 @@ export async function dispatchEmail(params: {
       const data = (await resp.json()) as { id?: string };
       providerMessageId = data.id || providerMessageId;
       status = 'sent';
-    } else if (integrations.emailProvider === 'smtp' && smtpHost && smtpUser && smtpPass) {
+    } else if (hasSmtp) {
       provider = 'smtp';
       const transporter = nodemailer.createTransport({
         host: smtpHost,
         port: smtpPort,
         secure: smtpPort === 465,
+        requireTLS: smtpPort !== 465,
+        connectionTimeout: 15_000,
+        greetingTimeout: 15_000,
+        socketTimeout: 20_000,
         auth: {
           user: smtpUser,
           pass: smtpPass,
         },
       });
       const info = await transporter.sendMail({
-        from: `"${safeSenderName.replace(/"/g, '')}" <${smtpFrom || smtpUser}>`,
+        from: smtpFromHeader,
         to: safeRecipient,
         cc: safeCc || undefined,
         bcc: safeBcc || undefined,

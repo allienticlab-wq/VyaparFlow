@@ -1055,9 +1055,9 @@ export const AdminPortalView: React.FC<{
                   }
                   className="w-52 h-8 text-xs"
                 >
-                  <option value="sandbox">Default Cloud Mailer</option>
+                  <option value="sandbox">Server Default Mailer (Zoho CPaaS SMTP)</option>
+                  <option value="smtp">Zoho CPaaS / Custom SMTP</option>
                   <option value="zoho_cpaas">Zoho CPaaS (ZeptoMail API)</option>
-                  <option value="smtp">Custom SMTP</option>
                   <option value="resend">Resend API</option>
                 </Select>
               </div>
@@ -1129,7 +1129,7 @@ export const AdminPortalView: React.FC<{
                     <Input
                       value={apiForm.smtpHost}
                       onChange={(e) => setApiForm({ ...apiForm, smtpHost: e.target.value })}
-                      placeholder="smtp.zoho.in"
+                      placeholder="smtp.zeptomail.in"
                       className="mt-1 font-mono text-xs"
                     />
                   </div>
@@ -1147,13 +1147,13 @@ export const AdminPortalView: React.FC<{
                     <Input
                       value={apiForm.smtpUser}
                       onChange={(e) => setApiForm({ ...apiForm, smtpUser: e.target.value })}
-                      placeholder="billing@company.in"
+                      placeholder="emailapikey"
                       className="mt-1 text-xs"
                     />
                   </div>
                   <div>
                     <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                      <label>SMTP Password</label>
+                      <label>SMTP Password / Token</label>
                       {integrations.hasSmtpPass && (
                         <span className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">{integrations.smtpPassMasked}</span>
                       )}
@@ -1162,16 +1162,16 @@ export const AdminPortalView: React.FC<{
                       type={showSecrets ? 'text' : 'password'}
                       value={apiForm.smtpPass}
                       onChange={(e) => setApiForm({ ...apiForm, smtpPass: e.target.value })}
-                      placeholder={integrations.hasSmtpPass ? 'Keep existing' : 'App Password'}
+                      placeholder={integrations.hasSmtpPass ? 'Keep existing' : 'Zoho CPaaS SMTP Token'}
                       className="mt-1 font-mono text-xs"
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="text-xs text-slate-500 dark:text-slate-400">Default Sender Address</label>
+                    <label className="text-xs text-slate-500 dark:text-slate-400">Verified Sender Address</label>
                     <Input
                       value={apiForm.smtpFrom}
                       onChange={(e) => setApiForm({ ...apiForm, smtpFrom: e.target.value })}
-                      placeholder="VyaparFlow Billing <billing@company.in>"
+                      placeholder="VyaparFlow GST <no-reply@vyaparflow.allienticlab.in>"
                       className="mt-1 text-xs"
                     />
                   </div>

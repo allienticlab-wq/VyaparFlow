@@ -809,9 +809,9 @@ export const GlobalSettingsTab: React.FC = () => {
           <div>
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">Email Provider</label>
             <Select value={String(settings['emailProvider'] ?? 'sandbox')} onChange={(e) => setSettings({ ...settings, emailProvider: e.target.value })}>
-              <option value="sandbox">Sandbox Simulator</option>
+              <option value="sandbox">Sandbox Simulator (uses Server SMTP if set)</option>
+              <option value="smtp">Zoho CPaaS / ZeptoMail SMTP (All Mail)</option>
               <option value="zoho_cpaas">Zoho CPaaS (ZeptoMail API)</option>
-              <option value="smtp">Custom SMTP</option>
               <option value="resend">Resend API</option>
             </Select>
           </div>
@@ -864,7 +864,11 @@ export const GlobalSettingsTab: React.FC = () => {
           )}
           <div>
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">SMTP Host</label>
-            <Input value={String(settings['smtpHost'] ?? '')} onChange={(e) => setSettings({ ...settings, smtpHost: e.target.value })} />
+            <Input
+              value={String(settings['smtpHost'] ?? '')}
+              placeholder="smtp.zeptomail.in"
+              onChange={(e) => setSettings({ ...settings, smtpHost: e.target.value })}
+            />
           </div>
           <div>
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">SMTP Port</label>
@@ -872,15 +876,23 @@ export const GlobalSettingsTab: React.FC = () => {
           </div>
           <div>
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">SMTP Username</label>
-            <Input value={String(settings['smtpUser'] ?? '')} onChange={(e) => setSettings({ ...settings, smtpUser: e.target.value })} />
+            <Input
+              value={String(settings['smtpUser'] ?? '')}
+              placeholder="emailapikey"
+              onChange={(e) => setSettings({ ...settings, smtpUser: e.target.value })}
+            />
           </div>
           <div>
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">SMTP From</label>
-            <Input value={String(settings['smtpFrom'] ?? '')} onChange={(e) => setSettings({ ...settings, smtpFrom: e.target.value })} />
+            <Input
+              value={String(settings['smtpFrom'] ?? '')}
+              placeholder="no-reply@vyaparflow.allienticlab.in"
+              onChange={(e) => setSettings({ ...settings, smtpFrom: e.target.value })}
+            />
           </div>
           <div>
-            <label className="text-xs font-medium text-slate-600 dark:text-slate-400">SMTP Password ({settings['hasSmtpPass'] ? 'Saved' : 'Not set'})</label>
-            <Input type="password" value={String(settings['smtpPass'] ?? '')} placeholder="Leave blank to keep current" onChange={(e) => setSettings({ ...settings, smtpPass: e.target.value })} />
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-400">SMTP Password / Send Mail Token ({settings['hasSmtpPass'] ? 'Saved' : 'Not set'})</label>
+            <Input type="password" value={String(settings['smtpPass'] ?? '')} placeholder="Leave blank to keep current or use server env" onChange={(e) => setSettings({ ...settings, smtpPass: e.target.value })} />
           </div>
           <div>
             <label className="text-xs font-medium text-slate-600 dark:text-slate-400">Resend API Key ({settings['hasResendApiKey'] ? 'Saved' : 'Not set'})</label>
